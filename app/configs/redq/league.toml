@@ -1,0 +1,40 @@
+# REDQ (Chen et al., 2021), the method the TMRL project trains Trackmania drivers with, for a
+# GPU league's shared learner: train_forever.py --learner-method redq, or "REDQ
+# (experimental)" on the panel's Advanced tab. src/tmrl_speedrun/algorithms/redq.py says what
+# each number does and where it comes from. EXPERIMENTAL: not yet run on a map in this trainer.
+#
+# The numbers are the paper's (and its code's). ADAPTED: gradients are clipped at 10 (the
+# recipes' value; the paper does not clip).
+#
+# From the league's recipe REDQ takes only the driver's size (hidden_sizes), gamma and n_step
+# (the cars' rows), the randomness target (target_entropy) and the driver's form; the cars use
+# the recipe's inputs and reward as always. The recipe's learning rates, quantile settings,
+# tau, warm-up and update numbers are not used: these are.
+
+[ensemble]
+# Ten critics; each target is the smaller value of two target critics drawn at random.
+critic_count = 10
+target_subset = 2
+critic_hidden = [256, 256]
+# Each target critic follows its critic by 0.5 % a step (Polyak averaging).
+tau = 0.005
+
+[learning]
+batch_size = 256
+actor_lr = 0.0003
+critic_lr = 0.0003
+entropy_lr = 0.0003
+adam_betas = [0.9, 0.999]
+alpha_betas = [0.9, 0.999]
+# The driver and its temperature learn on every 20th update; the critics on every update.
+actor_every = 20
+# At most 20 critic updates per row the cars drove (the paper's update-to-data ratio). Ten
+# cars drive about 4,500 rows a second, far more than the learner can update 20 times for, so
+# in a league this cap is not reached and the learner learns as fast as it can.
+updates_per_row = 20.0
+learning_starts = 5000
+gradient_clip_norm = 10.0
+
+[cars]
+# The driver goes out to the cars after this many updates (once per driver update).
+publish_every_updates = 20

@@ -1,0 +1,61 @@
+# linesight-v2.toml with QR-SAC's horizon instead of Linesight's 7-second mini race: gamma
+# 0.995 (a reward 10 s ahead counts about 37 %) over the whole race, and no mini race. Use it
+# with the car recipe configs/iqn/cars-short-g995.toml (the cars pack their 3-step rows at
+# the same 0.995).
+#
+# Why: on Vacanza the track pays 0.05 per metre plus 0.10 per new metre and costs 1 per
+# second. Within 7 seconds, crawling on can look better than a risky corner that ends a race
+# at -10, and nothing beyond 7 s counts; QR-SAC, which passes the same corner by minute 2,
+# looks further ahead.
+
+[actions]
+steering_levels = 3
+both_pedals = true
+
+[network]
+torso_sizes = [256, 256]
+embedding_dim = 64
+head_hidden = 512
+dueling = true
+
+[iqn]
+quantiles_learn = 8
+quantiles_act = 32
+kappa = 0.025
+target_action = "per_quantile_max"
+loss_by_target_spread = true
+target_spread_clamp_ratio = 4.0
+
+[horizon]
+n_steps = 3
+gamma_schedule = [[0, 0.995]]         # CHANGED (v2: 0.999 to 1)
+mini_race_steps = 0                   # CHANGED (v2: 140): no mini race
+oversample_long_term_steps = 40
+oversample_maximum_term_steps = 5
+
+[optimizer]
+batch_size = 512
+lr_schedule = [[0, 1e-3], [3000000, 5e-5], [12000000, 5e-5], [15000000, 1e-5]]
+adam_epsilon = 1e-4
+adam_betas = [0.9, 0.999]
+weight_decay_lr_ratio = 0.02
+clip_grad_norm = 30.0
+clip_grad_value = 1000.0
+target_soft_tau = 0.02
+target_every_samples = 2048
+
+[replay]
+samples_per_row = 32
+schedule_clock = "learning"
+memory_schedule = [[0, 200000, 20000]]
+finished_share = 0.10
+
+[exploration]
+epsilon_schedule = [[0, 1.0], [50000, 1.0], [300000, 0.1], [3000000, 0.03]]
+epsilon_boltzmann_schedule = [[0, 0.15], [3000000, 0.03]]
+tau_boltzmann = 0.05
+cut_n_steps_at_exploration = true
+
+[driver]
+publish_every_updates = 50
+refresh_every_decisions = 100

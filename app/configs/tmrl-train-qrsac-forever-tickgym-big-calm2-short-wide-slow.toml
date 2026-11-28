@@ -1,0 +1,148 @@
+# big-calm2-short-slow with wider networks: hidden_sizes [256, 256] -> [512, 512]. Nothing else differs from it.
+# Made for the settings queue of 2026-11-20 (tools/settings_queue.py). Untested when written.
+#
+# big-calm2-short learning in smaller steps: actor_lr 3e-4 -> 1e-4, critic_lr 1e-3 -> 3e-4,
+# entropy_lr 3e-4 -> 1e-4 (the step sizes of big-calm2-slow). Nothing else differs from
+# big-calm2-short. Meant to continue a trained driver (--source-run) whose test laps swing
+# around a level its champions no longer beat (Fall 2026 - 01, 2026-11-20: typical test
+# 20.10 s against a 20.079 s champion). Untested when written.
+#
+# The tickgym-big driver with less forced randomness (recipe big-calm2): big-a with
+# algorithm.target_entropy "auto" -> -2.0. Nothing else differs from big-a.
+#
+# Why: after 4.4 hours the from-scratch league stalled at 50.596 s. Its drivers sat exactly
+# on the automatic entropy target (+0.359 nats, measured 0.365), and that much randomness
+# is a lot of bad driving: where the driver preferred full gas (85 % of states) it did
+# something else one decision in five, and its steering wobbled with a standard deviation
+# of 0.31 of full lock. Training laps took 54.4 s while the same driver without the
+# randomness took about 51.1 s, and neither number had moved for 90 minutes. The driver
+# learns from the random laps, so it learns a line that survives its own wobble.
+#
+# The automatic target is -1 for steering plus 0.98 * ln(4) for the four pedal modes; the
+# pedal part asks for nearly uniform pedals. The targets tried here, total nats:
+#   - big-calm1  -1.0  roughly steering deviation 0.08 and the preferred pedal 98 % of the time
+#   - big-calm2  -2.0  roughly steering deviation 0.03
+#   - big-calm3  -3.0  roughly steering deviation 0.012
+# (the driver chooses the split between steering and pedals itself). The temperature is
+# still learned, so it falls on its own until the randomness matches the target.
+#
+# Run them next to unchanged big-a cars (league recipe "calm") from the tickgym-big
+# champion, so the fair multi-start tests show which target, if any, gets past the stall.
+# Untested when written.
+
+[experiment]
+name = "tmrl-qrsac-forever-tickgym-big-calm2-short-wide-slow"
+seed = 20261020
+mode = "continue"
+run_root = "runs/tmrl-forever"
+
+[bridge]
+protocol = "v1"
+host = "127.0.0.1"
+port = 8477
+connect_timeout_s = 2.0
+read_timeout_s = 1.0
+reconnect_delay_s = 0.5
+max_staleness_s = 0.250
+
+[action]
+frequency_hz = 20.0
+steering_rate_limit_per_s = 16.0
+pedal_rate_limit_per_s = 20.0
+mutually_exclusive_pedals = false
+pedal_mode = "binary"
+pedal_activation_threshold = 0.20
+require_trackmania_foreground = true
+restart_key = "delete"
+restart_hold_ms = 100
+post_restart_wait_s = 0.75
+control_semantics = "latched_recoverable_watchdog_v3"
+hold_watchdog_timeout_s = 0.25
+controller_pedal_semantics = "independent_pedals_v2"
+
+[progress]
+centerline_path = "tracks/tmrl-train/centerline.csv"
+expected_map_uid_fingerprint = 8943129
+search_window_behind = 8
+search_window_ahead = 40
+max_forward_jump_m = 25.0
+max_backward_jump_m = 8.0
+max_lateral_distance_m = 30.0
+checkpoint_regression_tolerance = 0
+
+[observation]
+include_kinematics = true
+include_orientation = true
+include_dynamics = true
+include_progress = true
+include_race = true
+include_previous_actions = true
+lookahead_m = [5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 150.0, 200.0]
+history_length = 2
+
+[reward]
+progress_per_m = 0.05
+new_max_progress_per_m = 0.0
+checkpoint = 0.0
+finish = 0.0
+time_per_s = -1.0
+backward_per_m = -0.08
+off_track_per_s = -0.50
+stuck = -10.0
+invalid_reset = -1.0
+control_jerk = -0.002
+max_progress_delta_m = 12.0
+
+[episode]
+timeout_s = 120.0
+no_progress_timeout_s = 4.0
+minimum_progress_speed_mps = 0.5
+backward_timeout_s = 2.0
+backward_speed_mps = 2.0
+telemetry_timeout_s = 1.0
+
+[replay]
+capacity = 200000
+batch_size = 256
+storage_dtype = "float32"
+save_on_checkpoint = true
+action_semantics = "requested_command_v2"
+
+[algorithm]
+name = "qrsac"
+device = "cpu"
+hidden_sizes = [512, 512]
+gamma = 0.995
+tau = 0.02
+actor_lr = 0.0001
+critic_lr = 0.0003
+entropy_lr = 0.0001
+target_entropy = -2.0
+warmup_steps = 1000
+updates_per_env_step = 0.125
+policy_sync_interval_updates = 20
+gradient_clip_norm = 10.0
+critic_type = "quantile"
+num_quantiles = 32
+num_critics = 2
+drop_top_quantiles = 0
+quantile_huber_kappa = 1.0
+n_step = 5
+max_actor_step_kl = 0.05
+pedal_modes = 4
+hybrid_mode_distribution = "joint_residual_v1"
+actor_log_probability_semantics = "stable_pretanh_v2"
+
+[checkpoint]
+root = "checkpoints/tmrl-qrsac-forever-v3-steer16-explore"
+save_every_env_steps = 0
+keep_periodic = 0
+save_initial_policy = true
+protect_best_progress = false
+protect_best_time = false
+
+[metrics]
+root = "runs/tmrl-qrsac-forever-v3-steer16-explore"
+flush_interval_s = 1.0
+tensorboard = false
+console_interval_s = 1.0

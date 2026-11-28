@@ -1,0 +1,8 @@
+[meta]
+name = "TMRL Speedrun Bridge"
+author = "Trackmania RL Speedrun"
+category = "TMRL"
+version = "0.1.4"
+
+[script]
+dependencies = [ "VehicleState" ]

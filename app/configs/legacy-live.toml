@@ -1,0 +1,106 @@
+# Bootstrap configuration for the TMRL_GrabData.op plugin already present on the audited PC.
+# The legacy packet exposes only speed, distance, position, inputs, finish, gear, and RPM.
+# It is suitable for connectivity/action diagnostics, not serious state-based training.
+
+[experiment]
+name = "legacy-live-diagnostic"
+seed = 20260806
+mode = "evaluate"
+run_root = "runs"
+
+[bridge]
+protocol = "legacy_tmrl"
+host = "127.0.0.1"
+port = 9000
+connect_timeout_s = 2.0
+read_timeout_s = 1.0
+reconnect_delay_s = 1.0
+max_staleness_s = 0.250
+
+[action]
+frequency_hz = 20.0
+steering_rate_limit_per_s = 8.0
+pedal_rate_limit_per_s = 10.0
+mutually_exclusive_pedals = true
+pedal_mode = "analog"
+pedal_activation_threshold = 0.0
+require_trackmania_foreground = true
+restart_key = "delete"
+restart_hold_ms = 35
+post_restart_wait_s = 0.75
+
+[progress]
+centerline_path = "tracks/simple/centerline.csv"
+expected_map_uid_fingerprint = 0 # legacy telemetry has no map identity; diagnostics only
+search_window_behind = 8
+search_window_ahead = 40
+max_forward_jump_m = 25.0
+max_backward_jump_m = 8.0
+max_lateral_distance_m = 30.0
+checkpoint_regression_tolerance = 0
+
+[observation]
+include_kinematics = true
+include_orientation = false
+include_dynamics = true
+include_progress = true
+include_race = true
+include_previous_actions = true
+lookahead_m = [5.0, 15.0, 30.0, 60.0]
+history_length = 2
+
+[reward]
+progress_per_m = 0.05
+new_max_progress_per_m = 0.01
+checkpoint = 5.0
+finish = 100.0
+time_per_s = -0.10
+backward_per_m = -0.08
+off_track_per_s = -0.50
+stuck = -2.0
+invalid_reset = -1.0
+control_jerk = -0.002
+max_progress_delta_m = 12.0
+
+[episode]
+timeout_s = 120.0
+no_progress_timeout_s = 4.0
+minimum_progress_speed_mps = 0.5
+backward_timeout_s = 2.0
+backward_speed_mps = 2.0
+telemetry_timeout_s = 1.0
+
+[replay]
+capacity = 500000
+batch_size = 256
+storage_dtype = "float32"
+save_on_checkpoint = false
+
+[algorithm]
+name = "sac"
+device = "cpu"
+hidden_sizes = [256, 256, 256]
+gamma = 0.995
+tau = 0.005
+actor_lr = 0.0003
+critic_lr = 0.0003
+entropy_lr = 0.0003
+target_entropy = "auto"
+warmup_steps = 10000
+updates_per_env_step = 1.0
+policy_sync_interval_updates = 100
+gradient_clip_norm = 10.0
+
+[checkpoint]
+root = "checkpoints"
+save_every_env_steps = 25000
+keep_periodic = 10
+save_initial_policy = true
+protect_best_progress = true
+protect_best_time = true
+
+[metrics]
+root = "runs"
+flush_interval_s = 2.0
+tensorboard = false
+console_interval_s = 2.0

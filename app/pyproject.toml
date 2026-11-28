@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trackmania-rl-speedrun"
+version = "0.1.0"
+description = "Pure-RL research platform for single-map Trackmania speedrunning"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = {text = "MIT"}
+authors = [{name = "Trackmania RL research project"}]
+dependencies = [
+  "numpy>=1.26,<3",
+]
+
+[project.optional-dependencies]
+train = [
+  "psutil>=6.0,<8",
+  "tensorboard>=2.17,<3",
+]
+windows = [
+  "vgamepad>=0.1.0,<1",
+]
+panel = [
+  "pillow>=10,<13",
+]
+dev = [
+  "pytest>=8.3,<10",
+  "pytest-cov>=5,<8",
+  "ruff>=0.9,<1",
+  "mypy>=1.13,<2",
+]
+
+[project.scripts]
+tmrl-speedrun = "tmrl_speedrun.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+pythonpath = ["src"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/tmrl_speedrun"]
+
+[[tool.mypy.overrides]]
+module = ["torch", "torch.*", "vgamepad"]
+ignore_missing_imports = true

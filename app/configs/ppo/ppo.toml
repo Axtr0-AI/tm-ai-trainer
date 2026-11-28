@@ -1,0 +1,71 @@
+# PPO's settings for a league with one shared learner (src/tmrl_speedrun/algorithms/ppo.py).
+#
+# EXPERIMENTAL: none of these numbers was tuned here. Trials of 2026-11-27 from scratch: in
+# 15 minutes on Vacanza (two runs) the first lap came after 1.7 and 2.8 minutes, against
+# QR-SAC's 6.2; in 105 minutes (one run per map) PPO stopped improving after about 45 minutes
+# and ended level with QR-SAC on Vacanza and 0.17 s slower on Niflheim, its steering spread
+# near the network's limit. They are the usual PPO practice: the PPO paper's MuJoCo settings (Schulman
+# et al. 2017, table 3), and CleanRL's and Stable-Baselines3's defaults where the paper says
+# nothing. A league keeps a frozen copy of this file (ppo-settings.json) from the day it is
+# made; a change here only affects leagues made after it.
+#
+# What the cars see, how they are paid and how big the driver network is come from the
+# league's recipe as for QR-SAC. The recipe's QR-SAC learning numbers (critics, temperature,
+# replay, n-step rows, its gamma) are not used: the cars send one row per decision.
+
+[rollout]
+# Rows learned from at once. The paper gathers 2,048 decisions per update from one
+# simulator; ten cars drive about 5,000 decisions a second here, so 8,192 rows make a new
+# driver every couple of seconds.
+rollout_rows = 8192
+# Rows from a driver at most this many versions older than the newest are used; older
+# ones are dropped (they show what an older driver did). 0: only the newest driver's rows.
+max_version_lag = 1
+# A car sends its rows and takes a newer driver this often within a race (decisions;
+# 100 is 5 seconds of race). 0: only at the start of each race.
+refresh_every_decisions = 100
+
+[update]
+# Passes over each batch: the paper's 10 for MuJoCo (3 for Atari).
+epochs = 10
+# Rows per gradient step: the paper uses 64 of 2,048 (32 steps a pass); 512 of 8,192 is
+# 16 steps a pass, a size a graphics card works through at once.
+minibatch_rows = 512
+# PPO's clip on how far one batch may move an action's probability: the paper's 0.2.
+clip = 0.2
+# Stop the passes early once the driver has moved this far (mean approximate KL from the
+# driver that drove). 0 is off, as in CleanRL and Stable-Baselines3.
+target_kl = 0.0
+# Scale each minibatch's advantages to mean 0 and spread 1 (CleanRL, Stable-Baselines3).
+normalize_advantages = true
+
+[returns]
+# Discount and GAE lambda: the paper's 0.99 and 0.95. (The QR-SAC recipes here use a
+# gamma of 0.999; 0.99 looks about 5 seconds ahead at 20 decisions a second.)
+gamma = 0.99
+gae_lambda = 0.95
+
+[losses]
+# Entropy bonus: none for the steering (the paper's MuJoCo setting), the paper's Atari
+# 0.01 for the choice among the four pedal modes.
+entropy_steering = 0.0
+entropy_pedals = 0.01
+# Weight of the value network's loss, 0.5 x its mean squared error (CleanRL's and
+# Stable-Baselines3's vf_coef 0.5). With a network of its own it only matters for the
+# gradient clip below.
+value_loss_weight = 0.5
+# Clip the value network's step per batch too (CleanRL's clip_vloss). 0 is off: it was
+# found not to help (Andrychowicz et al. 2021, "What matters in on-policy RL").
+value_clip = 0.0
+
+[optimizer]
+# Adam with the paper's learning rate 3e-4 for both networks, CleanRL's epsilon 1e-5, and
+# the gradient-norm clip 0.5 of CleanRL and Stable-Baselines3.
+policy_lr = 3e-4
+value_lr = 3e-4
+adam_epsilon = 1e-5
+max_grad_norm = 0.5
+
+[value]
+# PPO's value network: tanh layers (CleanRL's are 64 and 64; the driver here is 256 x 256).
+value_sizes = [256, 256]

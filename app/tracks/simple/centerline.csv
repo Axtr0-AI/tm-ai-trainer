@@ -1,0 +1,14 @@
+# x,y,z,checkpoint
+# Placeholder geometry for offline tests only. Replace it with the centerline of the local
+# validation map before live progress/reward testing. This is map geometry, not a human line.
+0.0,0.0,0.0,0
+10.0,0.0,0.0,0
+20.0,0.0,0.0,0
+30.0,0.0,0.0,1
+40.0,0.0,5.0,1
+50.0,0.0,15.0,1
+60.0,0.0,25.0,2
+70.0,0.0,30.0,2
+80.0,0.0,30.0,2
+90.0,0.0,30.0,3
+

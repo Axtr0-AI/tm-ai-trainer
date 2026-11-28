@@ -1,0 +1,386 @@
+"""What the control panel says about progress: how the champion of the run on screen is
+moving, and the best the AI has done on each map across every run the project keeps.
+
+Everything here reads files that training writes anyway (``status.json``, ``run.json``);
+nothing is written, and nothing here draws.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import re
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from tmrl_speedrun.forever_training import NONFINISH_SCORE_MS, RUN_FILE, STATUS_FILE
+from tmrl_speedrun.tracks import Track, read_run_track
+
+# --------------------------------------------------------------------------------------
+# How the champion is moving
+# --------------------------------------------------------------------------------------
+
+IMPROVING_WITHIN_MIN = 20.0
+STUCK_AFTER_MIN = 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class ChampionStep:
+    """A test after which the champion was faster than any champion before it."""
+
+    at_s: float  # seconds since 1970
+    seconds: float
+    gain_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class Trend:
+    state: str  # "improving", "slowing", "stuck", "idle" or "none"
+    text: str
+
+
+def champion_steps(tests: Iterable[tuple[float | None, float | None]]) -> list[ChampionStep]:
+    """The times the champion got faster, from (when, the champion's time after the test)
+    for each test in order. Tests without a time or a timed champion are passed over; the
+    first champion sets the mark and is not a step."""
+
+    tracker = StepTracker()
+    tracker.take(list(tests))
+    return tracker.steps
+
+
+class StepTracker:
+    """``champion_steps`` for a list of tests that only grows: each call reads the tests
+    that are new, so a long run costs no more to follow than a short one."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.best: float | None = None
+        self.steps: list[ChampionStep] = []
+
+    def take(
+        self,
+        tests: Sequence[Any],
+        read: Callable[[Any], tuple[float | None, float | None]] | None = None,
+    ) -> list[ChampionStep]:
+        """Read the tests from where the last call stopped (from the start if the list
+        got shorter: it was replaced); returns every step so far. ``read`` turns a test
+        into (when, the champion's time after it); without it the tests are such pairs."""
+
+        if len(tests) < self.count:
+            self.count, self.best, self.steps = 0, None, []
+        for test in tests[self.count :]:
+            at_s, seconds = test if read is None else read(test)
+            if seconds is None:
+                continue
+            if self.best is None:
+                self.best = seconds
+            elif seconds < self.best - 1e-9:
+                if at_s is not None:
+                    self.steps.append(ChampionStep(at_s, seconds, self.best - seconds))
+                self.best = seconds
+        self.count = len(tests)
+        return self.steps
+
+
+def ago_words(seconds: float) -> str:
+    """A length of time in a few words: "12 min", "1 h 40 min", "2 d 3 h"."""
+
+    minutes = max(0, round(seconds / 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    days, hours = divmod(hours, 24)
+    return f"{days} d {hours} h" if hours else f"{days} d"
+
+
+def champion_trend(
+    steps: Sequence[ChampionStep],
+    now_s: float,
+    *,
+    running: bool,
+    has_champion: bool,
+    stall_minutes: float | None = None,
+) -> Trend:
+    """One line on how training is going, from when the champion last got faster.
+
+    ``stall_minutes``: after this long without a faster champion a league hands over to the
+    lap-time fine-tune (``None``: it does not).
+    """
+
+    if not has_champion:
+        return Trend("none", "")
+    if not steps:
+        text = "No faster champion yet since the first one" if running else ""
+        return Trend("slowing" if running else "none", text)
+    last = steps[-1]
+    since_s = max(0.0, now_s - last.at_s)
+    if not running:
+        when = datetime.fromtimestamp(last.at_s)
+        return Trend(
+            "idle",
+            f"Last faster champion {when:%d %b %H:%M}, by {last.gain_s:.3f} s",
+        )
+    minutes = since_s / 60
+    if minutes < IMPROVING_WITHIN_MIN:
+        hour = sum(step.gain_s for step in steps if now_s - step.at_s <= 3600)
+        return Trend(
+            "improving",
+            f"Improving  ·  last faster champion {ago_words(since_s)} ago, by "
+            f"{last.gain_s:.3f} s  ·  {hour:.3f} s gained in the last hour",
+        )
+    if minutes < STUCK_AFTER_MIN:
+        return Trend("slowing", f"Slowing  ·  no faster champion for {ago_words(since_s)}")
+    text = f"Stuck  ·  no faster champion for {ago_words(since_s)}"
+    if stall_minutes is not None and minutes < stall_minutes:
+        text += f"  ·  fine-tuning takes over at {ago_words(stall_minutes * 60)}"
+    return Trend("stuck", text)
+
+
+# --------------------------------------------------------------------------------------
+# Every run's best
+# --------------------------------------------------------------------------------------
+
+MEMBER_NAME = re.compile(r"-m\d\d$")  # a league's cars: <league>-m01 ...
+THROWAWAY_PREFIX = "zz-"
+POLISH_FOLDER = Path("runs") / "polish" / "auto"
+
+
+@dataclass(frozen=True, slots=True)
+class RunRecord:
+    run: str
+    tree: str  # "" for the runs the panel starts, else the code copy's folder name
+    track_id: str
+    map_file: str  # the map file's name in lower case; "" when the run records none
+    champion_s: float | None  # its champion's test average
+    best_lap_s: float | None  # its fastest single training lap
+    training_laps: int
+    updated: datetime | None
+    tuned_s: float | None = None  # the champion's usual lap after the lap-time fine-tune
+
+    @property
+    def label(self) -> str:
+        return self.run if not self.tree else f"{self.run}  (test, {self.tree})"
+
+
+def _lap_seconds(value: Any) -> float | None:
+    """A time in milliseconds as seconds; ``None`` for anything that is not a lap time."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or not 0 < value < NONFINISH_SCORE_MS:
+        return None
+    return float(value) / 1000
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def read_tuned_s(project_root: Path, run: str) -> float | None:
+    """The usual lap of a run's champion after its finished automatic fine-tune."""
+
+    folder = project_root / POLISH_FOLDER / run
+    pointer = _read_json(folder / "latest.json").get("folder")
+    if not isinstance(pointer, str):
+        return None
+    state = _read_json(folder / pointer / "status.json")
+    return _lap_seconds(state.get("current_ms")) if state.get("state") == "done" else None
+
+
+def read_run_record(root: Path, tree: str = "") -> RunRecord | None:
+    """What a run folder says of its best; ``None`` for a folder that is not a run."""
+
+    status = _read_json(root / STATUS_FILE)
+    if not status:
+        return None
+    counters = status.get("counters") if isinstance(status.get("counters"), dict) else {}
+    backend = _read_json(root / RUN_FILE).get("backend")
+    map_path = backend.get("map_path") if isinstance(backend, dict) else None
+    try:
+        track_id = read_run_track(root / RUN_FILE) or ""
+    except Exception:  # an unreadable record must not hide the other runs
+        track_id = ""
+    laps = counters.get("training_episodes")
+    return RunRecord(
+        run=root.name,
+        tree=tree,
+        track_id=track_id,
+        # The file's own name, whichever system wrote the path (a run folder may have
+        # been recorded on Windows and be read on Linux, or the other way round).
+        map_file=re.split(r"[\\/]", map_path)[-1].lower() if isinstance(map_path, str) else "",
+        champion_s=_lap_seconds(status.get("champion_mean_ms")),
+        best_lap_s=_lap_seconds(counters.get("best_training_finish_ms")),
+        training_laps=laps if isinstance(laps, int) and not isinstance(laps, bool) else 0,
+        updated=_parse_time(status.get("updated_at_utc")),
+    )
+
+
+def run_folders(runs_root: Path) -> list[Path]:
+    """The run folders under ``runs_root``, without a league's cars (the league stands for
+    them) and without throwaway runs."""
+
+    try:
+        names = {entry.name for entry in os.scandir(runs_root) if entry.is_dir()}
+    except OSError:
+        return []
+    return [
+        runs_root / name
+        for name in sorted(names)
+        if not name.startswith(THROWAWAY_PREFIX)
+        and not (MEMBER_NAME.search(name) and MEMBER_NAME.sub("", name) in names)
+    ]
+
+
+def code_trees(project_root: Path) -> list[tuple[str, Path]]:
+    """The project and its code copies (runs/dev*), each with runs of its own."""
+
+    trees = [("", project_root)]
+    try:
+        copies = sorted(path for path in (project_root / "runs").glob("dev*") if path.is_dir())
+    except OSError:
+        copies = []
+    return trees + [(path.name, path) for path in copies]
+
+
+def scan_runs(project_root: Path) -> list[RunRecord]:
+    """Every run the project keeps, the code copies' test leagues included."""
+
+    records: list[RunRecord] = []
+    for tree, root in code_trees(project_root):
+        for folder in run_folders(root / "runs" / "forever"):
+            record = read_run_record(folder, tree)
+            if record is None:
+                continue
+            if not tree:
+                tuned = read_tuned_s(project_root, record.run)
+                if tuned is not None:
+                    record = RunRecord(**{**_fields(record), "tuned_s": tuned})
+            records.append(record)
+    return records
+
+
+def _fields(record: RunRecord) -> dict[str, Any]:
+    return {name: getattr(record, name) for name in RunRecord.__slots__}
+
+
+# The files a headless run keeps of its fastest lap (tickgym_environment's names): the lap's
+# record and its inputs as TICK input text.
+BEST_LAP_RECORD = "best-lap.json"
+BEST_LAP_INPUTS = "best-lap-inputs.txt"
+# The lap the fine-tuned champion drives from the start: <polish>/<run>/<try>/lap/lap-15.492s.txt
+_TUNED_LAP = re.compile(r"^lap-(\d+(?:\.\d+)?)s\.txt$")
+
+
+@dataclass(frozen=True, slots=True)
+class LapFile:
+    """The inputs of one lap the AI drove, as TICK input text, ready to be handed out."""
+
+    path: Path
+    seconds: float
+    run: str
+    source: str  # in words: where the lap comes from
+
+
+def run_folder(project_root: Path, record: RunRecord) -> Path:
+    """Where a run's files are: the project's runs, or a code copy's."""
+
+    tree = project_root if not record.tree else project_root / "runs" / record.tree
+    return tree / "runs" / "forever" / record.run
+
+
+def lap_files(project_root: Path, record: RunRecord) -> list[LapFile]:
+    """The laps of a run that have their inputs kept: its fastest training lap, and the laps
+    its fine-tuned champions drove from the start."""
+
+    found: list[LapFile] = []
+    root = run_folder(project_root, record)
+    seconds = _lap_seconds(_read_json(root / BEST_LAP_RECORD).get("finish_ms"))
+    if seconds is not None and (root / BEST_LAP_INPUTS).is_file():
+        found.append(LapFile(root / BEST_LAP_INPUTS, seconds, record.run, "fastest training lap"))
+    if not record.tree:
+        with contextlib.suppress(OSError):
+            for lap in (project_root / POLISH_FOLDER / record.run).glob("*/lap/lap-*s.txt"):
+                match = _TUNED_LAP.match(lap.name)
+                if match is not None:
+                    found.append(
+                        LapFile(lap, float(match.group(1)), record.run, "fine-tuned champion")
+                    )
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class MapRecord:
+    """One map: the fastest the AI has been on it, whichever run did it."""
+
+    name: str
+    track_ids: tuple[str, ...]
+    pb_s: float | None
+    champion: RunRecord | None  # the run whose champion is fastest
+    best_lap: RunRecord | None  # the run with the fastest single lap
+    tuned: RunRecord | None  # the run with the fastest fine-tuned champion
+    runs: int
+    fastest_inputs: LapFile | None = None  # the fastest lap whose inputs are kept
+
+
+def _fastest(runs: Sequence[RunRecord], field: str) -> RunRecord | None:
+    timed = [run for run in runs if getattr(run, field) is not None]
+    return min(timed, key=lambda run: getattr(run, field)) if timed else None
+
+
+def map_records(
+    tracks: Sequence[Track], runs: Sequence[RunRecord], project_root: Path | None = None
+) -> list[MapRecord]:
+    """One record per map that has a track, by name. Several tracks can share a map (another
+    reward line for it, a copy with a kill block): their runs count for the one map.
+
+    A run belongs to the map whose file it drives; a run that records no map file (the
+    live game) belongs to the map of its track. With ``project_root`` each record also
+    names the fastest lap on the map whose inputs are kept (``fastest_inputs``).
+    """
+
+    by_map: dict[str, list[Track]] = {}
+    for track in tracks:
+        by_map.setdefault(track.map_uid, []).append(track)
+    records = []
+    for group in by_map.values():
+        group.sort(key=lambda track: (len(track.id), track.id))
+        ids = tuple(track.id for track in group)
+        files = {Path(track.map_path).name.lower() for track in group}
+        own = [
+            run
+            for run in runs
+            if (run.map_file in files if run.map_file else (not run.tree and run.track_id in ids))
+        ]
+        laps = [lap for run in own for lap in lap_files(project_root, run)] if project_root else []
+        records.append(
+            MapRecord(
+                name=group[0].name,
+                track_ids=ids,
+                pb_s=next((t.pb_seconds for t in group if t.pb_seconds is not None), None),
+                champion=_fastest(own, "champion_s"),
+                best_lap=_fastest(own, "best_lap_s"),
+                tuned=_fastest(own, "tuned_s"),
+                runs=len(own),
+                fastest_inputs=min(laps, key=lambda lap: lap.seconds) if laps else None,
+            )
+        )
+    return sorted(records, key=lambda record: record.name.lower())

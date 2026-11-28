@@ -1,0 +1,14 @@
+{
+  "centerline": "tracks/tmrl-train/centerline.csv",
+  "episode_timeout_s": null,
+  "id": "tmrl-train",
+  "length_m": 3000.141,
+  "map_path": "~/Documents/Trackmania/Maps/My Maps/tmrl-train.Map.Gbx",
+  "map_uid": "OYmx2_int5k37dPa39ObFPziIL9",
+  "map_uid_fingerprint": 8943129,
+  "name": "TMRL-TRAIN",
+  "pb_seconds": null,
+  "reference_time_s": null,
+  "schema_version": 1,
+  "source": "openplanet_root_map_construction"
+}

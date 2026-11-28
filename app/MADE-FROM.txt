@@ -1,0 +1,3 @@
+Made 2026-11-25 18:59 UTC by tools/make_share_copy.py from the trainer's working tree.
+Holds: 181 src files, 59 configs files, 10 tools files, 3 docs files, 18 tests files, 4 plugins files.
+Holds no runs, drivers, maps, tracks or laps.

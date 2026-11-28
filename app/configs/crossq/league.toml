@@ -1,0 +1,46 @@
+# CrossQ (Bhatt et al., 2024) for a GPU league's shared learner: train_forever.py
+# --learner-method crossq, or "CrossQ (experimental)" on the panel's Advanced tab.
+# src/tmrl_speedrun/algorithms/crossq_league.py says what each number does and where it comes
+# from. EXPERIMENTAL: not yet run on a map in this trainer.
+#
+# The numbers are the paper's, which are also the project's own CrossQ for the old live-game
+# trainer (algorithms/crossq.py, hybrid_crossq_v1). ADAPTED: gradients are clipped at 10 (the
+# recipes' value; the paper does not clip).
+#
+# From the league's recipe CrossQ takes only the driver's size (hidden_sizes), gamma and
+# n_step (the cars' rows), the randomness target (target_entropy) and the driver's form; the
+# cars use the recipe's inputs and reward as always. The recipe's learning rates, quantile
+# settings, tau, warm-up and update numbers are not used: these are.
+
+[critics]
+critic_count = 2
+critic_hidden = [2048, 2048]
+
+[batch_renorm]
+# Each layer's input is renormalised by its batch; the running statistics move 1 % of the way
+# each update (the paper's momentum 0.99). Plain batch norm for the first 100,000 updates,
+# then corrections of the scale up to 3 times and of the shift up to 5 deviations.
+batch_renorm_momentum = 0.01
+batch_renorm_epsilon = 0.001
+batch_renorm_warmup_forwards = 100000
+batch_renorm_rmax = 3.0
+batch_renorm_dmax = 5.0
+
+[learning]
+batch_size = 256
+actor_lr = 0.001
+critic_lr = 0.001
+entropy_lr = 0.001
+adam_betas = [0.5, 0.999]
+alpha_betas = [0.9, 0.999]
+# The driver and its temperature learn on every 3rd update (policy delay 3).
+actor_every = 3
+# At most one critic update per row the cars drove. Ten cars drive about 4,500 rows a second,
+# more than the learner can update for, so in a league this cap is not reached.
+updates_per_row = 1.0
+learning_starts = 5000
+gradient_clip_norm = 10.0
+
+[cars]
+# The driver goes out to the cars after this many updates.
+publish_every_updates = 20

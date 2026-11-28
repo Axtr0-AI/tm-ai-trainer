@@ -1,0 +1,66 @@
+# IQN set up the way Linesight uses it (src/tmrl_speedrun/algorithms/iqn.py). EXPERIMENTAL.
+#
+# Every value is Linesight's (github.com/Linesight-RL/linesight, config_files/config.py and
+# inputs_list.py, read 2026-11-26) unless its comment says ADAPTED. Both projects decide 20
+# times a second (Linesight: 5 engine steps of 10 ms), so Linesight's counts of decisions
+# ("frames") carry over unchanged. The [sections] only group the names; a name left out
+# keeps the default in IQNSettings.
+#
+# A league copies these settings into its own folder (iqn-settings.json) when it is created;
+# editing this file later does not change a league that exists.
+
+[actions]
+# 3 steerings (full left, straight, full right) x 4 pedal choices (gas, nothing, brake,
+# gas and brake) = Linesight's 12 actions. More steering levels (an odd number) are
+# possible here because the game's steering is analog.
+steering_levels = 3
+both_pedals = true
+
+[network]
+# float_hidden_dim 256 (two layers), iqn_embedding_dimension 64, each dueling head one
+# hidden layer of dense_hidden_dimension // 2 = 512. Linesight's image branch is left out.
+torso_sizes = [256, 256]
+embedding_dim = 64
+head_hidden = 512
+dueling = true
+
+[iqn]
+quantiles_learn = 8     # iqn_n
+quantiles_act = 32      # iqn_k
+kappa = 0.025           # ADAPTED: Linesight 5e-3; this project pays 5x more per metre
+target_action = "per_quantile_max"   # Linesight's use_ddqn = false; "double" = use_ddqn true
+loss_by_target_spread = true
+target_spread_clamp_ratio = 4.0      # target_self_loss_clamp_ratio
+
+[horizon]
+n_steps = 3                           # must equal the recipe's algorithm.n_step
+gamma_schedule = [[0, 0.999], [1500000, 0.999], [2500000, 1.0]]
+mini_race_steps = 140                 # temporal_mini_race_duration_ms 7000 / 50 ms
+oversample_long_term_steps = 40
+oversample_maximum_term_steps = 5
+
+[optimizer]
+batch_size = 512
+lr_schedule = [[0, 1e-3], [3000000, 5e-5], [12000000, 5e-5], [15000000, 1e-5]]
+adam_epsilon = 1e-4
+adam_betas = [0.9, 0.999]
+weight_decay_lr_ratio = 0.02          # 1 / 50
+clip_grad_norm = 30.0
+clip_grad_value = 1000.0
+target_soft_tau = 0.02                # soft_update_tau
+target_every_samples = 2048           # number_memories_trained_on_between_target_network_updates
+
+[replay]
+samples_per_row = 32                  # number_times_single_memory_is_used_before_discard
+memory_schedule = [[0, 50000, 20000], [5000000, 100000, 75000], [7000000, 200000, 150000]]
+finished_share = 0.10                 # NOT Linesight's: the league's finished-lap share (0 = off)
+
+[exploration]
+epsilon_schedule = [[0, 1.0], [50000, 1.0], [300000, 0.1], [3000000, 0.03]]
+epsilon_boltzmann_schedule = [[0, 0.15], [3000000, 0.03]]
+tau_boltzmann = 0.05                  # ADAPTED: Linesight 0.01, x5 as kappa
+cut_n_steps_at_exploration = true     # discard_non_greedy_actions_in_nsteps
+
+[driver]
+publish_every_updates = 10            # send_shared_network_every_n_batches
+refresh_every_decisions = 100         # ADAPTED: Linesight 20 (update_inference_network_every_n_actions)

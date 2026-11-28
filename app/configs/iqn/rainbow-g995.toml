@@ -1,0 +1,78 @@
+# Rainbow IQN: linesight-v2-g995.toml (the download's IQN default) with all six parts of
+# Rainbow DQN (Hessel et al. 2018). EXPERIMENTAL: the panel offers it as "Rainbow" for a
+# headless league with one GPU learner, as it does IQN. Use it with the same car recipe as
+# the g995 IQN, configs/iqn/cars-short-g995.toml (3-step rows at gamma 0.995).
+#
+# The six parts, and where each comes from here:
+#   - distributional value: IQN's quantiles (already in IQN; Rainbow-IQN, Toromanoff et al.
+#     2019, uses IQN in place of Rainbow's C51);
+#   - dueling head: as in IQN;
+#   - n-step returns: 3, as in IQN and Rainbow;
+#   - double DQN: CHANGED target_action = "double" (g995: "per_quantile_max");
+#   - prioritized replay (Schaul et al. 2016): NEW, alpha 0.5 and beta 0.4 rising to 1 on
+#     straight lines, Rainbow's values. Beta follows the schedules' clock (here "learning")
+#     and reaches 1 at 15 million decisions, where the learning-rate schedule ends. Only
+#     which rows of the window of newest 200,000 rows are drawn changes; the window, the
+#     32 samples per row and the finished-lap share are as in g995;
+#   - noisy nets (Fortunato et al. 2018): NEW, factorised Gaussian noise on the dueling
+#     head's layers (not the torso), sigma0 0.5 as in Rainbow. So, as in Rainbow, no
+#     epsilon-greedy and no Boltzmann exploration: both schedules are 0 (CHANGED).
+# Everything else is linesight-v2-g995.toml's.
+
+[actions]
+steering_levels = 3
+both_pedals = true
+
+[network]
+torso_sizes = [256, 256]
+embedding_dim = 64
+head_hidden = 512
+dueling = true
+noisy_nets = true                     # NEW (Rainbow)
+noisy_sigma0 = 0.5                    # NEW (Rainbow)
+
+[iqn]
+quantiles_learn = 8
+quantiles_act = 32
+kappa = 0.025
+target_action = "double"              # CHANGED (g995: "per_quantile_max")
+loss_by_target_spread = true
+target_spread_clamp_ratio = 4.0
+
+[horizon]
+n_steps = 3
+gamma_schedule = [[0, 0.995]]
+mini_race_steps = 0
+oversample_long_term_steps = 40
+oversample_maximum_term_steps = 5
+
+[optimizer]
+batch_size = 512
+lr_schedule = [[0, 1e-3], [3000000, 5e-5], [12000000, 5e-5], [15000000, 1e-5]]
+adam_epsilon = 1e-4
+adam_betas = [0.9, 0.999]
+weight_decay_lr_ratio = 0.02
+clip_grad_norm = 30.0
+clip_grad_value = 1000.0
+target_soft_tau = 0.02
+target_every_samples = 2048
+
+[replay]
+samples_per_row = 32
+schedule_clock = "learning"
+memory_schedule = [[0, 200000, 20000]]
+finished_share = 0.10
+prioritized_replay = true             # NEW (Rainbow)
+per_alpha = 0.5                       # NEW (Rainbow)
+per_beta_schedule = [[0, 0.4], [15000000, 1.0]]   # NEW (Rainbow: 0.4 to 1 over training)
+per_epsilon = 1e-6                    # NEW: added to each row's loss for its priority
+
+[exploration]
+epsilon_schedule = [[0, 0.0]]         # CHANGED (g995: 1.0 falling to 0.03): noisy nets explore
+epsilon_boltzmann_schedule = [[0, 0.0]]   # CHANGED (g995: 0.15 falling to 0.03)
+tau_boltzmann = 0.05
+cut_n_steps_at_exploration = true     # no effect: with no random action, no row is cut
+
+[driver]
+publish_every_updates = 50
+refresh_every_decisions = 100

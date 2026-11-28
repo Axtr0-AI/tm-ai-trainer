@@ -1,0 +1,8 @@
+[meta]
+name = "TMRL Kill Blocks"
+author = "Trackmania RL Speedrun"
+category = "TMRL"
+version = "0.1.2"
+
+[script]
+dependencies = [ "Camera" ]

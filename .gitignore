@@ -1,0 +1,14 @@
+# What a person's own PC makes (the trainer keeps these out of its updates too).
+app/.venv/
+app/.python/
+app/.update/
+app/runs/
+app/this-pc.json
+app/tracks/*
+!app/tracks/tmrl-train/
+!app/tracks/simple/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log

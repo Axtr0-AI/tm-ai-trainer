@@ -1,0 +1,386 @@
+"""The control panel's map view, progress line, Maps page and Tests page: what they read
+and work out, without a window."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from itertools import pairwise
+from pathlib import Path
+
+from tmrl_speedrun.forever_monitor import RunMonitor
+from tmrl_speedrun.forever_training import EVENTS_FILE, RUN_FILE, STATUS_FILE
+from tmrl_speedrun.panel_lap import (
+    SPEED_RAMP,
+    coloured_stretches,
+    lap_picture,
+    ramp_colour,
+    read_lap,
+)
+from tmrl_speedrun.panel_queues import planned_minutes, read_queue, scan_queues, short_note
+from tmrl_speedrun.panel_records import (
+    ChampionStep,
+    StepTracker,
+    ago_words,
+    champion_steps,
+    champion_trend,
+    map_records,
+    run_folders,
+    scan_runs,
+)
+from tmrl_speedrun.tracks import Track
+
+# --------------------------------------------------------------------------------------
+# The lap from above
+# --------------------------------------------------------------------------------------
+
+
+def _lap_with_one_corner() -> list[tuple[float, float, float]]:
+    """4 s at 180 km/h, down to 90 km/h over a second, back up, and 3 s more."""
+
+    speeds = [50.0] * 80
+    speeds += [50.0 - 25.0 * step / 20 for step in range(1, 21)]
+    speeds += [25.0 + 25.0 * step / 20 for step in range(1, 21)]
+    speeds += [50.0] * 60
+    points = [(0.0, 10.0, 0.0)]
+    for speed in speeds:
+        points.append((points[-1][0] + speed * 0.05, 10.0, 0.0))
+    return points
+
+
+def test_a_laps_speed_comes_from_how_far_apart_its_rows_are() -> None:
+    lap = lap_picture(_lap_with_one_corner())
+    assert lap is not None
+    assert abs(lap.seconds - 9.0) < 1e-9
+    assert abs(lap.top_kmh - 180.0) < 0.5
+    assert 90.0 <= lap.slowest_kmh < 96.0  # smoothing rounds the bottom of the dip a little
+    assert abs(lap.length_m - (lap.points[-1][0] - lap.points[0][0])) < 1e-6
+    trace = lap.speed_trace()
+    assert trace[0][0] == 0.0 and abs(trace[-1][0] - 9.0) < 1e-9
+    assert lap_picture([(0.0, 0.0, 0.0)]) is None
+
+
+def test_the_slow_point_is_the_bottom_of_the_corner_and_the_start_is_not_one() -> None:
+    lap = lap_picture(_lap_with_one_corner())
+    assert lap is not None
+    slow = lap.slow_points()
+    assert len(slow) == 1
+    assert abs(slow[0].time_s - 5.0) <= 0.1
+    assert slow[0].drop_kmh > 80.0
+    # A standing start is slow, yet no corner: a lap that only speeds up has no slow point.
+    points = [(0.0, 0.0, 0.0)]
+    for step in range(1, 120):
+        points.append((points[-1][0] + min(step, 60) * 0.05, 0.0, 0.0))
+    faster = lap_picture(points)
+    assert faster is not None and faster.slow_points() == []
+
+
+def test_the_coloured_line_has_no_gaps_and_the_scale_runs_slow_to_fast() -> None:
+    lap = lap_picture(_lap_with_one_corner())
+    assert lap is not None
+    stretches = coloured_stretches(lap.speeds_kmh, lap.slowest_kmh, lap.top_kmh)
+    assert stretches[0][0] == 0 and stretches[-1][1] == len(lap.points) - 1
+    for (_first, last, step), (first, _last, other) in pairwise(stretches):
+        assert last == first and step != other  # each begins on the point the last ended on
+    assert min(step for _a, _b, step in stretches) == 0
+    assert ramp_colour(0.0) == SPEED_RAMP[0] and ramp_colour(1.0) == SPEED_RAMP[-1]
+    assert ramp_colour(-3.0) == SPEED_RAMP[0] and ramp_colour(7.0) == SPEED_RAMP[-1]
+    # Lighter with speed, so a dark stretch is a slow one.
+    light = [sum(int(ramp_colour(at / 10)[i : i + 2], 16) for i in (1, 3, 5)) for at in range(11)]
+    assert light == sorted(light)
+
+
+def test_a_lap_is_read_from_a_runs_path_file(tmp_path: Path) -> None:
+    path = tmp_path / "best-lap-path.csv"
+    path.write_text("# x,y,z\n0,5,0\n2.5,5,0\n5,5,0\n", encoding="utf-8")
+    lap = read_lap(path)
+    assert lap is not None and len(lap.points) == 3
+    assert abs(lap.top_kmh - 180.0) < 1e-6
+    assert read_lap(tmp_path / "missing.csv") is None
+
+
+# --------------------------------------------------------------------------------------
+# How the champion is moving
+# --------------------------------------------------------------------------------------
+
+
+def test_a_step_is_a_champion_faster_than_every_one_before() -> None:
+    tests = [(100.0, None), (200.0, 20.0), (300.0, 20.0), (400.0, 19.5), (500.0, 19.8),
+             (600.0, 19.4), (None, 19.0)]  # fmt: skip
+    steps = champion_steps(tests)
+    assert [(step.at_s, step.seconds) for step in steps] == [(400.0, 19.5), (600.0, 19.4)]
+    assert abs(steps[0].gain_s - 0.5) < 1e-9 and abs(steps[1].gain_s - 0.1) < 1e-9
+    # Read a few at a time, the answer is the same, and each test is read once.
+    tracker = StepTracker()
+    for end in (2, 5, len(tests)):
+        tracker.take(tests[:end])
+    assert tracker.steps == steps and tracker.count == len(tests)
+    # A list that got shorter was replaced: it is read from its start again.
+    assert tracker.take(tests[:4]) == steps[:1]
+    # A test can be any object, read through a function.
+    assert StepTracker().take(
+        [{"at": at, "s": s} for at, s in tests], lambda test: (test["at"], test["s"])
+    ) == steps  # fmt: skip
+
+
+def test_the_progress_line_says_how_long_since_a_faster_champion() -> None:
+    now = 1_000_000.0
+    recent = [ChampionStep(now - 3000, 20.0, 0.2), ChampionStep(now - 300, 19.9, 0.1)]
+    line = champion_trend(recent, now, running=True, has_champion=True)
+    assert line.state == "improving"
+    assert "5 min ago" in line.text and "0.300 s gained in the last hour" in line.text
+    slow = champion_trend(recent[:1], now, running=True, has_champion=True)
+    assert slow.state == "slowing" and "50 min" in slow.text
+    old = [ChampionStep(now - 5400, 20.0, 0.2)]
+    stuck = champion_trend(old, now, running=True, has_champion=True, stall_minutes=120)
+    assert stuck.state == "stuck" and "1 h 30 min" in stuck.text
+    assert "fine-tuning takes over at 2 h" in stuck.text
+    stopped = champion_trend(old, now, running=False, has_champion=True)
+    assert stopped.state == "idle" and stopped.text.startswith("Last faster champion")
+    assert champion_trend(old, now, running=True, has_champion=False).text == ""
+    assert champion_trend([], now, running=False, has_champion=True).text == ""
+    assert [ago_words(s) for s in (20, 720, 3600, 6000, 90000, 180000)] == [
+        "0 min", "12 min", "1 h", "1 h 40 min", "1 d 1 h", "2 d 2 h",
+    ]  # fmt: skip
+
+
+def test_the_monitor_keeps_when_each_test_ended(tmp_path: Path) -> None:
+    event = {
+        "event": "evaluation", "at_utc": "2026-11-18T16:11:55+00:00", "training_episode": 10,
+        "decision": "promote", "candidate_mean_ms": 15000.0, "champion_mean_ms": 15100.0,
+        "candidate_ms": [15000], "champion_ms": [15100],
+    }  # fmt: skip
+    undated = {key: value for key, value in event.items() if key != "at_utc"}
+    (tmp_path / EVENTS_FILE).write_text(
+        json.dumps(event) + "\n" + json.dumps(undated) + "\n", encoding="utf-8"
+    )
+    monitor = RunMonitor(tmp_path)
+    assert monitor.poll()
+    assert monitor.tests[0].at_s == datetime.fromisoformat(event["at_utc"]).timestamp()
+    assert monitor.tests[1].at_s is None
+
+
+# --------------------------------------------------------------------------------------
+# Every run's best
+# --------------------------------------------------------------------------------------
+
+
+def _run(
+    root: Path, name: str, *, champion_ms: float | None, best_ms: int | None = None,
+    map_file: str | None = "abc.Map.Gbx", track: str | None = None,
+) -> Path:  # fmt: skip
+    folder = root / "runs" / "forever" / name
+    folder.mkdir(parents=True)
+    status = {
+        "champion_mean_ms": champion_ms,
+        "counters": {"best_training_finish_ms": best_ms, "training_episodes": 12},
+        "updated_at_utc": "2026-11-18T16:12:19+00:00",
+    }
+    (folder / STATUS_FILE).write_text(json.dumps(status), encoding="utf-8")
+    record: dict[str, object] = {}
+    if map_file is not None:
+        record["backend"] = {"kind": "tickgym", "map_path": f"C:\\maps\\{map_file}"}
+    if track is not None:
+        record["track"] = track
+    (folder / RUN_FILE).write_text(json.dumps(record), encoding="utf-8")
+    return folder
+
+
+def _track(track_id: str, name: str, map_file: str, uid: str, pb: float | None = None) -> Track:
+    return Track(
+        id=track_id, name=name, map_path=Path("C:/maps") / map_file, map_uid=uid,
+        centerline=f"tracks/{track_id}/centerline.csv", pb_seconds=pb,
+    )  # fmt: skip
+
+
+def test_a_maps_best_is_the_fastest_of_all_its_runs_and_test_leagues(tmp_path: Path) -> None:
+    _run(tmp_path, "city-1", champion_ms=18500.0, best_ms=18400)
+    for car in ("city-1-m01", "city-1-m02"):  # a league's cars: the league stands for them
+        _run(tmp_path, car, champion_ms=17000.0, best_ms=17000)
+    _run(tmp_path, "zz-try", champion_ms=16000.0)  # a throwaway run
+    _run(tmp_path, "city-dnf", champion_ms=120000.0, best_ms=None)  # never finished a test
+    _run(tmp_path, "other-1", champion_ms=30000.0, map_file="xyz.Map.Gbx")
+    copy = tmp_path / "runs" / "dev-x"
+    # A test league of a code copy, on a track the project itself does not have.
+    _run(copy, "q-test-b", champion_ms=17800.0, best_ms=17750, track="city-block-d1")
+    (tmp_path / "runs" / "forever" / "not-a-run").mkdir()
+    polish = tmp_path / "runs" / "polish" / "auto" / "city-1"
+    (polish / "driver-a").mkdir(parents=True)
+    (polish / "latest.json").write_text(json.dumps({"folder": "driver-a"}), encoding="utf-8")
+    (polish / "driver-a" / "status.json").write_text(
+        json.dumps({"state": "done", "current_ms": 18350.5}), encoding="utf-8"
+    )
+
+    names = [folder.name for folder in run_folders(tmp_path / "runs" / "forever")]
+    assert names == ["city-1", "city-dnf", "not-a-run", "other-1"]
+    runs = scan_runs(tmp_path)
+    assert sorted(run.run for run in runs) == ["city-1", "city-dnf", "other-1", "q-test-b"]
+    tracks = [
+        _track("city", "City", "abc.Map.Gbx", "uid-city", pb=17.9),
+        _track("city-ai", "City (AI line)", "ABC.Map.Gbx", "uid-city"),  # the same map
+        _track("other", "Other", "xyz.Map.Gbx", "uid-other"),
+        _track("empty", "Empty", "none.Map.Gbx", "uid-empty", pb=10.0),
+    ]
+    city, empty, other = map_records(tracks, runs)
+    assert (city.name, city.track_ids) == ("City", ("city", "city-ai"))
+    assert (city.pb_s, city.runs) == (17.9, 3)
+    assert city.champion is not None and city.champion.run == "q-test-b"
+    assert city.champion.label == "q-test-b  (test, dev-x)" and city.champion.champion_s == 17.8
+    assert city.best_lap is not None and city.best_lap.best_lap_s == 17.75
+    assert city.tuned is not None and (city.tuned.run, city.tuned.tuned_s) == ("city-1", 18.3505)
+    assert (empty.champion, empty.best_lap, empty.runs) == (None, None, 0)
+    assert other.champion is not None and other.champion.champion_s == 30.0
+
+
+def test_a_maps_fastest_lap_with_kept_inputs_is_named_for_copying(tmp_path: Path) -> None:
+    from tmrl_speedrun.panel_records import BEST_LAP_INPUTS, BEST_LAP_RECORD, lap_files
+
+    def keep_lap(folder: Path, finish_ms: int) -> None:
+        (folder / BEST_LAP_RECORD).write_text(json.dumps({"finish_ms": finish_ms}), "utf-8")
+        (folder / BEST_LAP_INPUTS).write_text("0 seed 1\n0 accel 1\n", encoding="utf-8")
+
+    keep_lap(_run(tmp_path, "city-1", champion_ms=18500.0, best_ms=18400), 18400)
+    _run(tmp_path, "city-2", champion_ms=18000.0, best_ms=17900)  # no inputs kept
+    copy = tmp_path / "runs" / "dev-x"
+    keep_lap(_run(copy, "q-test-b", champion_ms=17800.0, best_ms=17750), 17750)
+    tracks = [_track("city", "City", "abc.Map.Gbx", "uid-city")]
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    lap = record.fastest_inputs
+    assert lap is not None and (lap.seconds, lap.run, lap.source) == (
+        17.75, "q-test-b", "fastest training lap"
+    )  # fmt: skip
+    assert lap.path == copy / "runs" / "forever" / "q-test-b" / BEST_LAP_INPUTS
+    # A fine-tuned champion's lap from the start counts too, when it is faster.
+    tuned = tmp_path / "runs" / "polish" / "auto" / "city-1" / "driver-a" / "lap"
+    tuned.mkdir(parents=True)
+    (tuned / "lap-17.612s.txt").write_text("0 seed 1\n0 accel 1\n", encoding="utf-8")
+    (tuned / "notes.txt").write_text("not a lap", encoding="utf-8")
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    assert record.fastest_inputs is not None
+    assert (record.fastest_inputs.seconds, record.fastest_inputs.source) == (
+        17.612, "fine-tuned champion"
+    )  # fmt: skip
+    city_2 = next(run for run in scan_runs(tmp_path) if run.run == "city-2")
+    assert lap_files(tmp_path, city_2) == []
+    # Without the project's folder (as before) nothing is looked up.
+    assert map_records(tracks, scan_runs(tmp_path))[0].fastest_inputs is None
+
+
+def test_a_live_game_run_belongs_to_the_map_of_its_track(tmp_path: Path) -> None:
+    _run(tmp_path, "main", champion_ms=50000.0, map_file=None, track="city")
+    record = map_records([_track("city", "City", "abc.Map.Gbx", "uid")], scan_runs(tmp_path))[0]
+    assert record.champion is not None and record.champion.run == "main"
+
+
+# --------------------------------------------------------------------------------------
+# The test queues
+# --------------------------------------------------------------------------------------
+
+NOW = datetime(2026, 11, 24, 21, 0, 0)
+
+
+def _plan(root: Path, file_name: str, **plan: object) -> Path:
+    folder = root / "runs" / "queue" / "plans"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{file_name}.json"
+    path.write_text(json.dumps(plan), encoding="utf-8")
+    return path
+
+
+def _log(root: Path, name: str, *lines: str) -> Path:
+    folder = root / "runs" / "queue" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "queue.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return folder
+
+
+def test_a_running_test_says_what_is_done_what_runs_and_what_waits(tmp_path: Path) -> None:
+    plan = _plan(
+        tmp_path, "t1", name="t1", track="city", first_minutes=180, second_minutes=30,
+        note="2026-11-24 18:30. Does it stay? The entry carries on. " + "More words. " * 40,
+        entries=[
+            {"name": "a", "carry_on": {"run": "q-x-b", "minutes": 105}},
+            {"name": "b", "carry_on": {"run": "q-x-b", "minutes": 105}},
+            {"name": "c", "track": "other"},
+        ],
+    )  # fmt: skip
+    assert planned_minutes(json.loads(plan.read_text(encoding="utf-8"))) == 105 + 105 + 210
+    folder = _log(
+        tmp_path, "t1",
+        "2026-11-24 20:15:36  league 'q-t1-a-t1' for 30 minutes",
+        "2026-11-24 20:46:11  'a': trial 1: faster by 0.517 s on the same starts: kept",
+        "2026-11-24 20:46:11  'a': trial 2: the lap has only 0 corners to try; no more trials",
+        "2026-11-24 20:50:00  league 'q-t1-b-t1' for 30 minutes",
+    )  # fmt: skip
+    (folder / "results.json").write_text(
+        json.dumps({"a": {"board_s": 17.779, "champion": {"finished": 100, "starts": 100,
+                                                         "mean_s": 17.796}}}),
+        encoding="utf-8",
+    )  # fmt: skip
+    view = read_queue(tmp_path, plan, NOW)
+    assert view is not None and view.state == "running"
+    assert (view.track, view.league, view.league_minutes) == ("city, other", "q-t1-b-t1", 30.0)
+    assert view.started == datetime(2026, 11, 24, 20, 15, 36) and view.ended is None
+    assert view.league_ends() == datetime(2026, 11, 24, 21, 20, 0)
+    assert view.ends_about() == view.started + timedelta(minutes=420)
+    # The note: without its date, whole sentences, as many as fit.
+    assert view.note.startswith("Does it stay? The entry carries on. More words.")
+    assert len(view.note) <= 230 and view.note.endswith("More words.")
+    a, b, c = view.entries
+    assert (a.state, a.usual_s, a.finished, a.board_s) == ("done", 17.796, "100/100", 17.779)
+    assert a.note == "trial 1 kept"
+    assert (b.state, c.state) == ("running", "waiting")
+    # Long past what its last line announced, with no word since: it ended without saying so.
+    late = read_queue(tmp_path, plan, NOW + timedelta(hours=3))
+    assert late is not None and late.state == "ended early" and late.league == ""
+    assert [entry.state for entry in late.entries] == ["done", "no result", "no result"]
+
+
+def test_finished_waiting_and_withdrawn_tests(tmp_path: Path) -> None:
+    done = _plan(tmp_path, "done", name="done", track="city", entries=[{"name": "a"}])
+    _log(tmp_path, "done", "2026-11-23 10:00:00  league 'q-done-a-a' for 5 minutes",
+         "2026-11-23 10:09:00  queue finished")  # fmt: skip
+    stopped = _plan(tmp_path, "halt", name="halt", track="city", entries=[{"name": "a"}])
+    _log(tmp_path, "halt", "2026-11-24 09:00:00  league 'q-halt-a-a' for 50 minutes",
+         "2026-11-24 09:10:00  stopped")  # fmt: skip
+    fresh = _plan(tmp_path, "next", name="next", track="city", entries=[{"name": "a"}])
+    withdrawn = _plan(tmp_path, "gone", name="gone", track="city", entries=[{"name": "a"}])
+    (tmp_path / "runs" / "queue" / "gone").mkdir()  # a folder and no log: it never ran
+    empty = _plan(tmp_path, "empty", name="empty", track="city", entries=[])
+    now = datetime.now()
+    assert read_queue(tmp_path, done, now).state == "finished"  # type: ignore[union-attr]
+    assert read_queue(tmp_path, stopped, now).state == "stopped"  # type: ignore[union-attr]
+    waiting = read_queue(tmp_path, fresh, now)
+    assert waiting is not None and waiting.state == "waiting" and waiting.started is None
+    # A plan nobody started for days is a draft, not a test that waits.
+    assert read_queue(tmp_path, fresh, now + timedelta(days=5)) is None
+    assert read_queue(tmp_path, withdrawn, now) is None
+    assert read_queue(tmp_path, empty, now) is None
+    # Reading a plan makes no folder: a folder would stop the queue from ever starting.
+    assert not (tmp_path / "runs" / "queue" / "next").exists()
+    assert [view.name for view in scan_queues(tmp_path, now)] == ["next", "halt", "done"]
+
+
+def test_two_plan_files_with_one_name_show_once_as_the_one_that_ran(tmp_path: Path) -> None:
+    _plan(tmp_path, "draft", name="same", track="city", entries=[{"name": "idea"}])
+    _plan(tmp_path, "same", name="same", track="city", entries=[{"name": "block"}])
+    _log(
+        tmp_path, "same",
+        "2026-11-24 09:00:00  league 'q-same-block-a' for 5 minutes",
+        "2026-11-24 09:10:00  'block': timing its champion",
+        "2026-11-24 09:11:00  stopped",
+    )  # fmt: skip
+    copy = tmp_path / "runs" / "dev-y"
+    _plan(copy, "same", name="same", track="city", entries=[{"name": "elsewhere"}])
+    views = scan_queues(tmp_path, datetime.now())
+    assert [(view.tree, view.entries[0].name) for view in views] == [
+        ("dev-y", "elsewhere"),  # waiting, so first
+        ("", "block"),
+    ]
+
+
+def test_a_note_is_cut_at_a_sentence() -> None:
+    assert short_note("2026-11-24. One. Two.") == "One. Two."
+    question = "Is it really so, after all of that?"
+    assert short_note(f"2026-11-24 18:30. {question} " + "x" * 300, 60) == question
+    assert short_note("word " * 100, 40).endswith(" ...")
