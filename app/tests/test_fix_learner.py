@@ -777,7 +777,11 @@ def test_an_old_saved_replay_with_no_record_of_its_blocks_still_loads_and_is_wat
     # version 0.5.
     _learner_with_replay(tmp_path / "a", None, cache)
     meta = json.loads((cache / shared_learner.REPLAY_CACHE_META).read_text(encoding="utf-8"))
-    assert set(meta) == {"state_id", "size", "observation_dim", "total_inserted"}
+    # (A save now also says where its ring had come to, and how large it was; 0.5's did not.)
+    old_keys = {"state_id", "size", "observation_dim", "total_inserted"}
+    assert set(meta) == old_keys | {"position", "capacity"}
+    meta = {key: value for key, value in meta.items() if key in old_keys}
+    (cache / shared_learner.REPLAY_CACHE_META).write_text(json.dumps(meta), encoding="utf-8")
 
     # On a map with blocks: taken back as before, and said once.
     learner, rows, lines = _replay_reload(tmp_path, (first,), cache)

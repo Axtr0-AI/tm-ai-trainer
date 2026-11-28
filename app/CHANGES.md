@@ -1,5 +1,11 @@
 # What's new
 
+## 0.5.3 (2026-11-28)
+- Training no longer runs out of memory on PCs with less RAM: the learner's replay is sized to fit the PC, and a saved replay that is too big is read back in parts (only the newest that fit). If the system ever ends the learner for lack of memory, the panel says so.
+- A map you added already can get a reward line from your PB: Settings, Map and run, "Line from my PB ..." (or from another lap of yours). The map's old line stays for its runs; a new version of the map is added with the new line, ready for a new run.
+- A champion's own lap from the real start is now kept beside it, with its exact inputs. The Maps page shows and copies whichever is fastest of the training lap, the champion's lap and the fine-tuned laps, and says which kind it is. The website shows the same fastest lap.
+- If adding a map from a lap fails while training is running, the panel now says why: stop training first (the lap is replayed in TICK, which training is using).
+
 ## 0.5.2 (2026-11-28)
 - Long maps: a test lap that does not finish now scores the run's own race limit (at least 2 minutes), so a car that crashes no longer ranks ahead of one that finishes. The panel, the Maps page and the website show times over two minutes.
 - Long maps added with no lap: races grow longer as the trail grows, up to 10 minutes, so the AI can reach the finish on its own (short maps still end races at 2 minutes). A finished lap of any length goes to the learner whole.

@@ -382,6 +382,50 @@ def add_chunk(
     return count
 
 
+def newest_spans(size: int, position: Any, keep: int) -> list[tuple[int, int]]:
+    """The (start, stop) spans of a saved ring's newest ``keep`` rows, oldest first. A ring
+    that had come round (``position`` inside it) has its oldest rows from ``position`` on;
+    a save that does not say where it had come to (up to version 0.5) is taken in order."""
+
+    if isinstance(position, int) and not isinstance(position, bool) and 0 < position < size:
+        order = [(position, size), (0, position)]
+    else:
+        order = [(0, size)]
+    spans: list[tuple[int, int]] = []
+    left = max(0, int(keep))
+    for start, stop in reversed(order):
+        if left <= 0:
+            break
+        take = min(left, stop - start)
+        spans.append((stop - take, stop))
+        left -= take
+    return spans[::-1]
+
+
+def save_rows(path: Path, replay: ReplayBuffer | CardReplayBuffer, name: str) -> None:
+    """Write one column of a replay's rows as a NumPy file. A ring in RAM is written
+    straight from its own memory; one on the graphics card a piece at a time, so that a
+    column of gigabytes is never all in RAM at once on its way to the disk."""
+
+    if not isinstance(replay, CardReplayBuffer) or replay.size <= CARD_LOAD_ROWS:
+        np.save(path, stored_rows(replay, name))
+        return
+    column = getattr(replay, name)
+    size = replay.size
+    first = column[:CARD_LOAD_ROWS].cpu().numpy()
+    out = np.lib.format.open_memmap(
+        path, mode="w+", dtype=first.dtype, shape=(size, *first.shape[1:])
+    )
+    try:
+        out[: len(first)] = first
+        for start in range(len(first), size, CARD_LOAD_ROWS):
+            stop = min(size, start + CARD_LOAD_ROWS)
+            out[start:stop] = column[start:stop].cpu().numpy()
+        out.flush()
+    finally:
+        del out
+
+
 # --------------------------------------------------------------------------------------
 # The link: a server in the learner, a client in each car
 # --------------------------------------------------------------------------------------
@@ -1397,12 +1441,15 @@ class SharedLearner:
         meta.unlink(missing_ok=True)  # while the arrays are written the cache is nobody's
         replay = self.replay
         for name in CHUNK_FIELDS:
-            np.save(folder / f"{name}.npy", stored_rows(replay, name))
+            save_rows(folder / f"{name}.npy", replay, name)
         record: dict[str, Any] = {
             "state_id": state_id,
             "size": replay.size,
             "observation_dim": replay.observation_dim,
             "total_inserted": replay.total_inserted,
+            # Where the ring had come to: a load that keeps fewer rows keeps the newest.
+            "position": replay.position,
+            "capacity": replay.capacity,
         }
         if self.kill_blocks is not None:
             record["kill_blocks"] = [block.to_json() for block in self.kill_blocks]
@@ -1454,23 +1501,30 @@ class SharedLearner:
             chunk = {name: np.load(folder / f"{name}.npy", mmap_mode="r") for name in CHUNK_FIELDS}
             limit = self.max_n_steps
             self._note_long_rows(rows_over_horizon(chunk, limit), "the saved replay")
-            if self.replay_on_card:
-                # In pieces, so that gigabytes of rows never sit in RAM on their way to the
-                # card. The saved rows were all checked when they first came in, so the
-                # newest ``capacity`` of them land in the same slots as in one piece.
-                size = len(chunk["rewards"])
-                first = max(0, size - self.replay.capacity)
-                added = 0
-                for start in range(first, size, CARD_LOAD_ROWS):
+            # In pieces, to the card or into RAM, so that gigabytes of rows never sit in RAM
+            # on their way into the ring: read whole, and its rows copied once more on the
+            # way, a saved replay took twice its size at once, and the system ended a learner
+            # doing that (exit code -9). Only the newest rows the ring holds are read (its
+            # capacity is what fits this PC's memory: ``replay_budget``), in the order they
+            # came in where the save says where its ring had come to (``position``). The
+            # saved rows were all checked when they first came in.
+            size = len(chunk["rewards"])
+            added = 0
+            for start, stop in newest_spans(size, meta.get("position"), self.replay.capacity):
+                for at in range(start, stop, CARD_LOAD_ROWS):
                     piece = {
-                        name: rows[start : min(size, start + CARD_LOAD_ROWS)]
+                        name: rows[at : min(stop, at + CARD_LOAD_ROWS)]
                         for name, rows in chunk.items()
                     }
                     added += add_chunk(self.replay, piece, max_n_steps=limit)
-            else:
-                added = add_chunk(self.replay, chunk, max_n_steps=limit)
         except (OSError, ValueError):
             return 0
+        if size > self.replay.capacity:
+            self.log(
+                f"The saved replay has {size:,} rows, more than this learner's replay holds "
+                f"({self.replay.capacity:,}, what fits this PC's memory): the newest "
+                f"{added:,} are taken back."
+            )
         self.rows = max(self.rows, int(meta.get("total_inserted", added)))
         self.replay.total_inserted = max(self.replay.total_inserted, self.rows)
         if added and unrecorded:
@@ -1541,7 +1595,7 @@ class SharedLearner:
         meta = folder / FINISHED_META
         meta.unlink(missing_ok=True)
         for name in CHUNK_FIELDS:
-            np.save(folder / f"{FINISHED_PREFIX}{name}.npy", stored_rows(kept, name))
+            save_rows(folder / f"{FINISHED_PREFIX}{name}.npy", kept, name)
         record: dict[str, Any] = {
             "size": kept.size,
             "observation_dim": kept.observation_dim,

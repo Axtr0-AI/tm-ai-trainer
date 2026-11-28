@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from tmrl_speedrun.forever_training import (
+    CHAMPION_LAP_INPUTS,
+    CHAMPION_LAP_RECORD,
     NONFINISH_SCORE_MS,
     RUN_FILE,
     STATUS_FILE,
@@ -323,6 +325,13 @@ BEST_LAP_RECORD = "best-lap.json"
 BEST_LAP_INPUTS = "best-lap-inputs.txt"
 # The lap the fine-tuned champion drives from the start: <polish>/<run>/<try>/lap/lap-15.492s.txt
 _TUNED_LAP = re.compile(r"^lap-(\d+(?:\.\d+)?)s\.txt$")
+# The champion's own lap from the start, kept beside it (forever_training's names): a single
+# run's in its folder, a league's beside its board (league-best.json, whose sequence it names).
+LEAGUE_BEST_RECORD = "league-best.json"
+# What each kind of kept lap is called where it is shown.
+TRAINING_LAP_LABEL = "fastest training lap"
+CHAMPION_LAP_LABEL = "champion's lap from the start"
+TUNED_LAP_LABEL = "fine-tuned champion"
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,23 +352,48 @@ def run_folder(project_root: Path, record: RunRecord) -> Path:
 
 
 def lap_files(project_root: Path, record: RunRecord) -> list[LapFile]:
-    """The laps of a run that have their inputs kept: its fastest training lap, and the laps
-    its fine-tuned champions drove from the start."""
+    """The laps of a run that have their inputs kept: its fastest training lap, its
+    champion's own lap from the start (``champion_lap``), and the laps its fine-tuned
+    champions drove from the start."""
 
     found: list[LapFile] = []
     root = run_folder(project_root, record)
     seconds = _lap_seconds(_read_json(root / BEST_LAP_RECORD).get("finish_ms"), record.nonfinish_ms)
     if seconds is not None and (root / BEST_LAP_INPUTS).is_file():
-        found.append(LapFile(root / BEST_LAP_INPUTS, seconds, record.run, "fastest training lap"))
+        found.append(LapFile(root / BEST_LAP_INPUTS, seconds, record.run, TRAINING_LAP_LABEL))
+    champion = champion_lap(root, record)
+    if champion is not None:
+        found.append(champion)
     if not record.tree:
         with contextlib.suppress(OSError):
             for lap in (project_root / POLISH_FOLDER / record.run).glob("*/lap/lap-*s.txt"):
                 match = _TUNED_LAP.match(lap.name)
                 if match is not None:
-                    found.append(
-                        LapFile(lap, float(match.group(1)), record.run, "fine-tuned champion")
-                    )
+                    found.append(LapFile(lap, float(match.group(1)), record.run, TUNED_LAP_LABEL))
     return found
+
+
+def champion_lap(root: Path, record: RunRecord) -> LapFile | None:
+    """The champion's own lap from the start kept in a run's folder, when it is the lap of
+    the champion that stands there now: a league's names the board's sequence it was put
+    there with (league-best.json's), a single run's the time its champion was promoted
+    (status.json's). A lap of an earlier champion is never shown as this one's."""
+
+    lap = _read_json(root / CHAMPION_LAP_RECORD)
+    seconds = _lap_seconds(lap.get("finish_ms"), record.nonfinish_ms)
+    inputs = root / CHAMPION_LAP_INPUTS
+    belongs = lap.get("champion")
+    if seconds is None or not isinstance(belongs, dict) or not inputs.is_file():
+        return None
+    if "sequence" in belongs:
+        key, current = "sequence", _read_json(root / LEAGUE_BEST_RECORD).get("sequence")
+    else:
+        standing = _read_json(root / STATUS_FILE).get("champion")
+        key = "promoted_at_utc"
+        current = standing.get(key) if isinstance(standing, dict) else None
+    if current is None or belongs.get(key) != current:
+        return None
+    return LapFile(inputs, seconds, record.run, CHAMPION_LAP_LABEL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +408,23 @@ class MapRecord:
     tuned: RunRecord | None  # the run with the fastest fine-tuned champion
     runs: int
     fastest_inputs: LapFile | None = None  # the fastest lap whose inputs are kept
+    # The fastest champion's own lap from the start (with its inputs) of any of its runs.
+    champion_lap: LapFile | None = None
+
+
+def fastest_single_lap_s(record: MapRecord) -> float | None:
+    """The fastest single lap the AI drove on a map: its fastest training lap, or a
+    champion's own lap from the start where that was faster."""
+
+    times = [
+        seconds
+        for seconds in (
+            None if record.best_lap is None else record.best_lap.best_lap_s,
+            None if record.champion_lap is None else record.champion_lap.seconds,
+        )
+        if seconds is not None
+    ]
+    return min(times) if times else None
 
 
 def _fastest(runs: Sequence[RunRecord], field: str) -> RunRecord | None:
@@ -392,7 +443,9 @@ def map_records(
     file of that name: two maps can each have a "Track.Map.Gbx", and neither must take the
     other's runs, times and laps (nor hand out the other's lap to copy). A run that records
     neither (the live game) belongs to the map of its track. With ``project_root`` each
-    record also names the fastest lap on the map whose inputs are kept (``fastest_inputs``).
+    record also names the fastest lap on the map whose inputs are kept (``fastest_inputs``:
+    a training lap, a champion's own lap from the start, or a fine-tuned champion's), and
+    the fastest champion's own lap from the start (``champion_lap``).
     """
 
     by_map: dict[str, list[Track]] = {}
@@ -422,6 +475,7 @@ def map_records(
             )
         ]
         laps = [lap for run in own for lap in lap_files(project_root, run)] if project_root else []
+        champion_laps = [lap for lap in laps if lap.source == CHAMPION_LAP_LABEL]
         records.append(
             MapRecord(
                 name=group[0].name,
@@ -432,6 +486,9 @@ def map_records(
                 tuned=_fastest(own, "tuned_s"),
                 runs=len(own),
                 fastest_inputs=min(laps, key=lambda lap: lap.seconds) if laps else None,
+                champion_lap=(
+                    min(champion_laps, key=lambda lap: lap.seconds) if champion_laps else None
+                ),
             )
         )
     return sorted(records, key=lambda record: record.name.lower())

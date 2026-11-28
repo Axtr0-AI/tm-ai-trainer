@@ -165,7 +165,7 @@ section's line says how it is set (the map and run, the stop rule, what new runs
 and so on). A box you change turns blue, its section says how many changes are not saved,
 and the top of the tab lists them until you press **Save settings**.
 
-- **Map and run**: the map (and *Add a map*), its kill blocks, following the map the game
+- **Map and run**: the map (and *Add a map*; *Line from my PB* gives a map you added already a new reward line from your PB or another lap, as a new version of the map), its kill blocks, following the map the game
   is on, which of the map's runs to use, or a name for a new one.
 - **When to stop**: when you stop it, or after a number of training laps or minutes; your
   personal best (for the progress bar and the PB stop); stopping when the champion beats

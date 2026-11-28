@@ -66,6 +66,7 @@ from tmrl_speedrun.forever_league import (
     SHARED_LEARNER_CONFIG,
     read_league_spec,
     read_member_record,
+    read_session_end,
 )
 from tmrl_speedrun.forever_monitor import PB_MS, RunMonitor, nice_ticks
 from tmrl_speedrun.forever_training import (
@@ -122,9 +123,11 @@ from tmrl_speedrun.panel_records import (
     StepTracker,
     ago_words,
     champion_trend,
+    fastest_single_lap_s,
     map_records,
     scan_runs,
 )
+from tmrl_speedrun.replay_budget import OUT_OF_MEMORY_WORDS
 from tmrl_speedrun.replay_file import (
     ReplayError,
     ReplayHeader,
@@ -145,11 +148,13 @@ from tmrl_speedrun.tickgym_environment import (
 )
 from tmrl_speedrun.tracks import (
     DEFAULT_TRACK_ID,
+    MAX_TRACK_ID_LENGTH,
     Track,
     TrackError,
     list_tracks,
     read_run_track,
     track_id_from_name,
+    valid_track_id,
     write_track,
 )
 from tmrl_speedrun.trail import is_explore
@@ -2176,13 +2181,49 @@ def newest_pb_question(offer: PbOffer) -> str:
     )
 
 
-def track_add_command(map_file: str, lap_file: str | None, name: str | None = None) -> list[str]:
+def track_add_command(
+    map_file: str, lap_file: str | None, name: str | None = None, track_id: str | None = None
+) -> list[str]:
     """The trainer command that adds a map: from a lap (a game replay or a TICK input
-    file), or with no lap; ``name`` names the map when its file's name does not."""
+    file), or with no lap; ``name`` names the map when its file's name does not, and
+    ``track_id`` gives the new track its own id (another line for a map set up already)."""
 
     command = [str(trainer_python()), "-u", str(TRAINER_SCRIPT), "track-add", "--map", map_file]
     command += ["--lap", lap_file] if lap_file else ["--no-lap"]
-    return [*command, "--name", name] if name else command
+    if name:
+        command += ["--name", name]
+    return [*command, "--id", track_id] if track_id else command
+
+
+# "New line from my PB": another reward line for a map that is set up already. The map's own
+# line is never replaced (its runs were trained on it); a new version of the map is added.
+LINE_TITLE = "New line for this map: use your PB?"
+
+
+def line_from_pb_question(map_name: str, header: ReplayHeader) -> str:
+    """What is asked when the chosen map has a replay of the player's PB to make a line from."""
+
+    time_words = "" if header.time_ms is None else f" ({header.time_ms / 1000:.3f} s)"
+    return (
+        f"The game saved a replay of your personal best on {map_name}{time_words}.\n\n"
+        "Make the reward line from it? The map's current line stays as it is for the runs "
+        "trained on it: a new version of the map is added with this line, and you start a "
+        "new run on it. Only the car's positions are kept, never your speed or inputs.\n\n"
+        "No: choose another lap instead (a replay or a TICK input file)."
+    )
+
+
+def free_track_id(base: str, tracks_root: Path | None = None) -> str:
+    """A track id like ``base`` that no track has yet: base, base-2, base-3 ..."""
+
+    root = TRACKS_ROOT if tracks_root is None else tracks_root
+    base = base[: MAX_TRACK_ID_LENGTH - 4].strip("-") or "line"
+    number = 1
+    while True:
+        candidate = base if number == 1 else f"{base}-{number}"
+        if valid_track_id(candidate) and not (root / candidate / "track.json").exists():
+            return candidate
+        number += 1
 
 
 def default_gym_map() -> Path | None:
@@ -5163,6 +5204,23 @@ def update_done_text(version: str) -> str:
     )
 
 
+def out_of_memory_words(run_root: Path, since: float | None) -> str | None:
+    """What to say when training ended because the system ended the league's learner, as
+    the league recorded it in its session-end record (newer than ``since``): most likely
+    the PC ran out of memory (train_forever.py says so for a learner ended by SIGKILL).
+    ``None`` for any other end."""
+
+    record = read_session_end(run_root, since=since)
+    outcome = str((record or {}).get("outcome", ""))
+    if OUT_OF_MEMORY_WORDS not in outcome:
+        return None
+    return (
+        "Training stopped: the system ended the league's learner, most likely because the PC "
+        "ran out of memory. The league's replay is now sized to fit this PC's memory: start "
+        "the league again to carry on."
+    )
+
+
 def update_failed_text(error: trainer_updates.UpdateError) -> str:
     """Why an update was not done, and whether the trainer's files were left alone."""
 
@@ -6027,11 +6085,13 @@ class ControlPanel:
                     if gap < 0
                     else (f"{gap:.3f} s slower than you", INK_2)
                 )
+            # The fastest single lap: a training lap, or a champion's own lap from the start.
+            single = fastest_single_lap_s(record)
             rows.append(
                 [
                     record.name,
                     "-" if champion is None else f"{champion.champion_s:.3f} s",
-                    "-" if record.best_lap is None else f"{record.best_lap.best_lap_s:.3f} s",
+                    "-" if single is None else f"{single:.3f} s",
                     "-" if record.tuned is None else f"{record.tuned.tuned_s:.3f} s",
                     "-" if record.pb_s is None else f"{record.pb_s:.3f} s",
                     against,
@@ -6060,9 +6120,11 @@ class ControlPanel:
         tk.Label(
             frame,
             text="The steering, gas and brake of the fastest lap the AI drove on each map, as "
-            "TICK input text. Copy inputs puts them on the clipboard: paste them into TICK's "
-            "input editor to watch the lap or drive against it. The first line sets the race "
-            "seed the lap was driven with. These are simulator laps.",
+            "TICK input text: the fastest training lap, a champion's own lap from the start, "
+            "or a fine-tuned champion's, whichever was fastest (From says which). Copy inputs "
+            "puts them on the clipboard: paste them into TICK's input editor to watch the lap "
+            "or drive against it. The first line sets the race seed the lap was driven with. "
+            "These are simulator laps.",
             bg=SURFACE, fg=MUTED, font=(FONT, 9), wraplength=1200, justify="left",
         ).pack(anchor="w", padx=16, pady=(2, 4))  # fmt: skip
         self.lap_copy_note = tk.Label(frame, text="", bg=SURFACE, fg=GOOD, font=(FONT, 10))
@@ -6361,6 +6423,15 @@ class ControlPanel:
         styled_button(line, "Add a map ...", self.add_map).pack(side="right", padx=(8, 0))
         self.map_menu_holder = tk.Frame(line, bg=SURFACE)
         self.map_menu_holder.pack(side="right")
+        _row, line = self._settings_setting(
+            "map", "Reward line from your PB",
+            "Give the chosen map a reward line from your PB, or from another lap of yours.",
+            "For a map added with no lap that cannot find the finish, or one whose line you "
+            "want to change. The map's current line stays for the runs trained on it: a new "
+            "version of the map is added with the new line (named '... (PB line)'), chosen "
+            "here, and you start a new run on it. Only the car's positions are kept.",
+        )  # fmt: skip
+        styled_button(line, "Line from my PB ...", self.add_line_from_lap).pack(side="right")
         _row, line = self._settings_setting(
             "map", "Kill blocks",
             "Boxes on the map where a training race ends, to keep the AI off a way you do not "
@@ -6915,8 +6986,69 @@ class ControlPanel:
         self._start_track_add(str(map_file), str(offer.replay), offer.name)
         return True
 
+    def add_line_from_lap(self) -> None:
+        """Give the chosen map a reward line from the game's replay of the player's PB on it,
+        or else from a lap file. The map's own line is not changed (its runs were trained on
+        it): a new version of the map is added with the new line, and chosen."""
+
+        track = find_track(self._form_track())
+        if track is None:
+            self.settings_message.configure(
+                text="Choose a map that is set up (or set one up with 'Add a map') first.",
+                fg=CRITICAL,
+            )
+            return
+        map_file: Path | None = Path(str(track.map_path)).expanduser() if track.map_path else None
+        if map_file is None or not map_file.is_file():
+            map_file = self._map_file_for(track.map_uid)
+        if map_file is None:
+            self.settings_message.configure(
+                text=f"The file of {track.name} could not be found on this PC.", fg=CRITICAL
+            )
+            return
+        from tkinter import filedialog, messagebox
+
+        lap_file: str | None = None
+        pb = usable_pb_replay(map_file)
+        if pb is not None:
+            use_pb = messagebox.askyesnocancel(
+                LINE_TITLE, line_from_pb_question(track.name, pb[1]), parent=self.root
+            )
+            if use_pb is None:
+                return
+            if use_pb:
+                lap_file = str(pb[0])
+        if lap_file is None:
+            if pb is None:
+                self.settings_message.configure(
+                    text=f"No usable PB replay of {track.name} was found (one driven in one "
+                    "go, in Documents/Trackmania/Replays/Autosaves): choose a lap instead.",
+                    fg=INK_2,
+                )
+            replays = game_folders().replays
+            lap_file = filedialog.askopenfilename(
+                parent=self.root,
+                title=f"Choose one lap driven on {track.name} (a replay or a TICK file)",
+                initialdir=str(replays) if replays is not None and replays.is_dir() else None,
+                filetypes=[
+                    ("Game replays and TICK input files", "*.Replay.Gbx *.txt"),
+                    ("Game replays", "*.Replay.Gbx"),
+                    ("TICK input files", "*.txt"),
+                    ("All files", "*.*"),
+                ],
+            )
+            if not lap_file:
+                return
+        kind = "PB line" if pb is not None and lap_file == str(pb[0]) else "lap line"
+        new_id = free_track_id(f"{track.id}-{'pb' if kind == 'PB line' else 'lap'}")
+        self._start_track_add(str(map_file), lap_file, f"{track.name} ({kind})", new_id)
+
     def _start_track_add(
-        self, map_file: str, lap_file: str | None, name: str | None = None
+        self,
+        map_file: str,
+        lap_file: str | None,
+        name: str | None = None,
+        track_id: str | None = None,
     ) -> None:
         self.settings_message.configure(
             text=(
@@ -6927,11 +7059,17 @@ class ControlPanel:
             fg=INK_2,
         )
         threading.Thread(
-            target=self._run_track_add, args=(map_file, lap_file, name), daemon=True
+            target=self._run_track_add, args=(map_file, lap_file, name, track_id), daemon=True
         ).start()
 
-    def _run_track_add(self, map_file: str, lap_file: str | None, name: str | None = None) -> None:
-        command = track_add_command(map_file, lap_file, name)
+    def _run_track_add(
+        self,
+        map_file: str,
+        lap_file: str | None,
+        name: str | None = None,
+        track_id: str | None = None,
+    ) -> None:
+        command = track_add_command(map_file, lap_file, name, track_id)
         try:
             done = subprocess.run(
                 command,
@@ -6950,17 +7088,28 @@ class ControlPanel:
             lines = [line for line in (done.stdout if ok else done.stderr).splitlines() if line]
         except (OSError, subprocess.TimeoutExpired) as exc:
             ok, lines = False, [f"Track not added: {exc}"]
-        self.events.put(("track_added", (ok, lines, map_file, name)))
+        self.events.put(("track_added", (ok, lines, map_file, name, track_id)))
 
     def _on_track_added(
-        self, ok: bool, lines: list[str], map_file: str, name: str | None = None
+        self,
+        ok: bool,
+        lines: list[str],
+        map_file: str,
+        name: str | None = None,
+        track_id: str | None = None,
     ) -> None:
         for line in lines:
             self._append_log(line, error=not ok)
         if not ok:
-            self.settings_message.configure(
-                text=lines[-1] if lines else "The map was not added.", fg=CRITICAL
-            )
+            text = lines[-1] if lines else "The map was not added."
+            if self._running()[0]:
+                # Adding a map from a lap replays the lap in TICK's simulator, which the
+                # training is using too: the likeliest cause, said in words.
+                text += (
+                    " Training is running: stop it, wait until it has saved, and add the map "
+                    "again (the lap is replayed in TICK, which the training is using)."
+                )
+            self.settings_message.configure(text=text, fg=CRITICAL)
             return
         labels = track_labels()
         self._track_ids = {label: track_id for track_id, label in labels.items()}
@@ -6969,7 +7118,7 @@ class ControlPanel:
         maps = sorted(labels.values())
         fit_menu(styled_menu(self.map_menu_holder, self.form["track"], maps), maps, 22).pack()
         with contextlib.suppress(TrackError):
-            added = labels.get(track_id_from_name(name or Path(map_file).name))
+            added = labels.get(track_id or track_id_from_name(name or Path(map_file).name))
             if added is not None:
                 self.form["track"].set(added)  # shows the new map's (empty) run list
         self.settings_message.configure(
@@ -8587,6 +8736,7 @@ class ControlPanel:
             return
         self.child_kind = kind
         self.child_exit = None
+        self.child_started_at = time.time()  # what the session-end record must be newer than
         self.stop_requested_at = None
         self.last_log_line = ""
         threading.Thread(target=self._read_stderr, args=(self.child,), daemon=True).start()
@@ -8740,7 +8890,14 @@ class ControlPanel:
                     error=True,
                 )
             else:
-                self._append_log(f"{what} exited with code {self.child_exit}.", error=True)
+                memory = (
+                    out_of_memory_words(self.run_root, getattr(self, "child_started_at", None))
+                    if self.child_kind == "train"
+                    else None
+                )
+                self._append_log(
+                    memory or f"{what} exited with code {self.child_exit}.", error=True
+                )
             self.stop_requested_at = None
             if self.closing:
                 self._shutdown()

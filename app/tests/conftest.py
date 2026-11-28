@@ -25,3 +25,15 @@ def project_config() -> ProjectConfig:
 import os  # noqa: E402
 
 os.environ.setdefault("TMRL_NO_ORDER_SCAN", "1")
+
+
+@pytest.fixture
+def big_pc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PC with plenty of memory and no WSL, whatever PC the tests run on: a league's replay
+    is sized to the memory where its learner runs (replay_budget.py), and a test that expects
+    today's 3,000,000 rows must not depend on the test PC's own memory."""
+
+    from tmrl_speedrun import replay_budget
+
+    monkeypatch.setattr(replay_budget, "total_memory_bytes", lambda: 64 * replay_budget.GB)
+    monkeypatch.setattr(replay_budget, "running_in_wsl", lambda: False)

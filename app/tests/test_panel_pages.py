@@ -293,6 +293,74 @@ def test_a_maps_fastest_lap_with_kept_inputs_is_named_for_copying(tmp_path: Path
     assert map_records(tracks, scan_runs(tmp_path))[0].fastest_inputs is None
 
 
+def test_a_champions_own_lap_from_the_start_is_shown_when_it_is_the_fastest(
+    tmp_path: Path,
+) -> None:
+    from tmrl_speedrun.forever_training import CHAMPION_LAP_INPUTS, CHAMPION_LAP_RECORD
+    from tmrl_speedrun.panel_link import maps_message
+    from tmrl_speedrun.panel_records import (
+        BEST_LAP_INPUTS,
+        BEST_LAP_RECORD,
+        CHAMPION_LAP_LABEL,
+        LEAGUE_BEST_RECORD,
+        fastest_single_lap_s,
+    )
+
+    def keep(folder: Path, name: str, inputs: str, record: dict[str, object]) -> None:
+        (folder / name).write_text(json.dumps(record), encoding="utf-8")
+        target = BEST_LAP_INPUTS if name == BEST_LAP_RECORD else CHAMPION_LAP_INPUTS
+        (folder / target).write_text(inputs, encoding="utf-8")
+
+    # A single run: its fastest training lap 18.4 s, its champion's own lap 18.2 s.
+    single = _run(tmp_path, "city-1", champion_ms=18_300.0, best_ms=18_400)
+    status = json.loads((single / STATUS_FILE).read_text(encoding="utf-8"))
+    promoted = "2026-11-28T10:00:00+00:00"
+    (single / STATUS_FILE).write_text(
+        json.dumps(status | {"champion": {"promoted_at_utc": promoted}}), encoding="utf-8"
+    )
+    keep(single, BEST_LAP_RECORD, "training\n", {"finish_ms": 18_400})
+    keep(single, CHAMPION_LAP_RECORD, "champion\n",
+         {"finish_ms": 18_200, "champion": {"promoted_at_utc": promoted}})  # fmt: skip
+    # A fine-tuned champion's lap of 18.25 s: slower than the champion's own.
+    tuned = tmp_path / "runs" / "polish" / "auto" / "city-1" / "driver-a" / "lap"
+    tuned.mkdir(parents=True)
+    (tuned / "lap-18.250s.txt").write_text("tuned\n", encoding="utf-8")
+    tracks = [_track("city", "City", "abc.Map.Gbx", "uid-city")]
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    lap = record.fastest_inputs
+    assert lap is not None and (lap.seconds, lap.run, lap.source) == (
+        18.2, "city-1", CHAMPION_LAP_LABEL
+    )  # fmt: skip
+    assert lap.source == "champion's lap from the start"
+    assert lap.path.read_text(encoding="utf-8") == "champion\n"
+    assert record.champion_lap == lap and fastest_single_lap_s(record) == 18.2
+    # The website's Maps table gives the same fastest single lap.
+    row = maps_message([record])["rows"][0]
+    assert row[2] == "18.200 s"
+    # A lap of an earlier champion (promoted at another time) is never shown as this one's.
+    (single / STATUS_FILE).write_text(
+        json.dumps(status | {"champion": {"promoted_at_utc": "2026-11-28T11:00:00+00:00"}}),
+        encoding="utf-8",
+    )
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    assert record.champion_lap is None and record.fastest_inputs is not None
+    assert (record.fastest_inputs.seconds, record.fastest_inputs.source) == (
+        18.25, "fine-tuned champion"
+    )  # fmt: skip
+    assert fastest_single_lap_s(record) == 18.4
+    # A league's lap names the board's sequence: shown while that champion stands.
+    league = _run(tmp_path, "city-lg", champion_ms=18_100.0)
+    (league / LEAGUE_BEST_RECORD).write_text(json.dumps({"sequence": 7}), encoding="utf-8")
+    keep(league, CHAMPION_LAP_RECORD, "league\n",
+         {"finish_ms": 18_050, "champion": {"sequence": 7, "member": "city-lg-m01"}})  # fmt: skip
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    assert record.fastest_inputs is not None
+    assert (record.fastest_inputs.run, record.fastest_inputs.seconds) == ("city-lg", 18.05)
+    (league / LEAGUE_BEST_RECORD).write_text(json.dumps({"sequence": 8}), encoding="utf-8")
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    assert record.champion_lap is None
+
+
 def test_a_live_game_run_belongs_to_the_map_of_its_track(tmp_path: Path) -> None:
     _run(tmp_path, "main", champion_ms=50000.0, map_file=None, track="city")
     record = map_records([_track("city", "City", "abc.Map.Gbx", "uid")], scan_runs(tmp_path))[0]

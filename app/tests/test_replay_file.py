@@ -275,3 +275,49 @@ def test_the_map_of_the_newest_pb_is_offered_with_that_pb(
     command = panel.track_add_command("x.Map.Gbx", str(fresh), "Test Map")
     assert command[-4:] == ["--lap", str(fresh), "--name", "Test Map"]
     assert "--name" not in panel.track_add_command("x.Map.Gbx", None)
+
+def test_a_map_set_up_already_gets_a_new_line_from_the_players_pb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    panel = _tool("forever_control_panel", "forever_control_panel_new_line")
+    # The command gives the new version of the map its own id and name.
+    command = panel.track_add_command(
+        "x.Map.Gbx", "pb.Replay.Gbx", "Fall 02 (PB line)", "fall-02-pb"
+    )
+    assert command[-6:] == ["--lap", "pb.Replay.Gbx", "--name", "Fall 02 (PB line)", "--id",
+                            "fall-02-pb"]  # fmt: skip
+    assert "--id" not in panel.track_add_command("x.Map.Gbx", None)
+    # A free id: the map's own line is never replaced.
+    (tmp_path / "fall-02-pb").mkdir()
+    (tmp_path / "fall-02-pb" / "track.json").write_text("{}", encoding="utf-8")
+    assert panel.free_track_id("fall-02-pb", tmp_path) == "fall-02-pb-2"
+    assert panel.free_track_id("fall-02-lap", tmp_path) == "fall-02-lap"
+    assert len(panel.free_track_id("x" * 60, tmp_path)) <= panel.MAX_TRACK_ID_LENGTH
+    # The button: the chosen map's PB replay, a new track named and chosen, nothing replaced.
+    map_file = tmp_path / "Fall 02.Map.Gbx"
+    map_file.write_bytes(b"map")
+    track = SimpleNamespace(id="fall-02", name="Fall 02", map_path=str(map_file), map_uid="u")
+    header = SimpleNamespace(time_ms=31_234)
+    pb = tmp_path / "pb.Replay.Gbx"
+    monkeypatch.setattr(panel, "find_track", lambda chosen: track)
+    monkeypatch.setattr(panel, "usable_pb_replay", lambda path: (pb, header))
+    monkeypatch.setattr(panel, "TRACKS_ROOT", tmp_path)
+    asked: list[str] = []
+
+    def answer(title: str, question: str, parent: Any = None) -> bool:
+        asked.append(question)
+        return True
+
+    monkeypatch.setattr("tkinter.messagebox.askyesnocancel", answer)
+    started: list[tuple[Any, ...]] = []
+    fake = SimpleNamespace(
+        _form_track=lambda: "Fall 02", root=None,
+        settings_message=SimpleNamespace(configure=lambda **kw: None),
+        _map_file_for=lambda uid: None,
+        _start_track_add=lambda *args: started.append(args),
+    )  # fmt: skip
+    panel.ControlPanel.add_line_from_lap(fake)
+    assert "31.234 s" in asked[0] and "stays as it is" in asked[0]
+    assert started == [(str(map_file), str(pb), "Fall 02 (PB line)", "fall-02-pb-2")]

@@ -1029,6 +1029,7 @@ def test_a_cars_folder_that_leads_elsewhere_is_left_alone(tmp_path: Path) -> Non
     assert any("'lg-m02' is not one of this league's own" in line for line in said)
 
 
+@pytest.mark.usefixtures("big_pc")
 def test_a_league_without_the_new_options_starts_its_cars_and_learner_as_before(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

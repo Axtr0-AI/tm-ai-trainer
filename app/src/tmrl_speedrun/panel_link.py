@@ -37,7 +37,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from tmrl_speedrun.forever_training import NONFINISH_SCORE_MS
 from tmrl_speedrun.panel_lap import LapPicture
 from tmrl_speedrun.panel_queues import QueueView
-from tmrl_speedrun.panel_records import MapRecord
+from tmrl_speedrun.panel_records import MapRecord, fastest_single_lap_s
 
 USER_AGENT = "AI-Training-Panel-Helper/0.1"
 FRAME_LIMIT = 256 * 1024  # a message must be strictly smaller, in UTF-8 bytes
@@ -297,7 +297,9 @@ def maps_message(records: Sequence[MapRecord]) -> Message:
             [
                 record.name,
                 seconds_text(None if champion is None else champion.champion_s),
-                seconds_text(None if record.best_lap is None else record.best_lap.best_lap_s),
+                # A training lap, or a champion's own lap from the start where faster (as
+                # on the panel's Maps page).
+                seconds_text(fastest_single_lap_s(record)),
                 seconds_text(None if tuned is None else tuned.tuned_s),
                 seconds_text(record.pb_s),
                 against,

@@ -43,12 +43,17 @@ from tmrl_speedrun.forever_files import (
 from tmrl_speedrun.forever_monitor import DECISION_PERIOD_S, RunMonitor
 from tmrl_speedrun.forever_training import (
     CHAMPION_ACTOR_FILE,
+    CHAMPION_LAP_INPUTS,
+    CHAMPION_LAP_RECORD,
     CHAMPION_UNTIMED_FILE,
     EVENTS_FILE,
     STANDARD_START_VARIANT,
     STATUS_FILE,
     TIME_SEMANTICS,
     SessionLimits,
+    actor_fingerprint,
+    remove_champion_lap,
+    write_champion_lap,
 )
 from tmrl_speedrun.kill_blocks import (
     KillBlock,
@@ -913,11 +918,18 @@ class FileChampionBoard:
         learner: dict[str, Any],
         actor_payload: dict[str, Any],
         protocol: str = "single_start_v1",
+        lap_from: Path | None = None,
     ) -> bool:
         """Make this champion the league's best unless a faster one is already there.
 
         A champion timed with a different test protocol is replaced whatever its time:
         the two numbers do not measure the same thing.
+
+        ``lap_from`` is the folder of the car that publishes it. Where that car kept a test
+        lap from the real start of exactly the champion's weights (``actor_payload``'s), the
+        lap goes beside the champion (champion-lap.json, its inputs; ``write_champion_lap``),
+        naming the board's sequence. Otherwise the lap kept beside the champion before is
+        taken away: it belonged to another driver.
         """
 
         with _locked(self.root / BOARD_LOCK_FILE):
@@ -947,6 +959,17 @@ class FileChampionBoard:
                 # Flushed to the disk, with the champion before kept (write_champion_file).
                 write_champion_file(self.root / name, payload)
             atomic_json(self.root / BOARD_RECORD_FILE, record)
+            try:
+                write_champion_lap(
+                    lap_from,
+                    self.root,
+                    actor_fingerprint(actor_payload.get("actor")),
+                    champion={"sequence": record["sequence"], "member": member},
+                )
+            except Exception as exc:  # the lap is an extra: the champion stands without it
+                with contextlib.suppress(OSError):
+                    remove_champion_lap(self.root)
+                self.log(f"[league] The champion's lap could not be put beside it: {exc}")
             return True
 
 
@@ -1064,11 +1087,14 @@ def set_aside_records(
     # The saves before the champion files go with them: a reader falls back to one when the
     # newest file is missing (read_champion_file), and would find the champion set aside.
     backups = tuple(champion_backup(Path(name)).name for name in CHAMPION_FILES)
+    # The champion's own lap from the start goes with the champion (its record first).
+    champion_lap = (CHAMPION_LAP_RECORD, CHAMPION_LAP_INPUTS)
     league_files = (
-        BOARD_RECORD_FILE, BOARD_STATE_FILE, CHAMPION_ACTOR_FILE, BEST_LAP_RECORD_FILE,
-        BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE, RECORD_FILE, RECORD_ACTOR_FILE, *backups,
+        *champion_lap, BOARD_RECORD_FILE, BOARD_STATE_FILE, CHAMPION_ACTOR_FILE,
+        BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE, RECORD_FILE,
+        RECORD_ACTOR_FILE, *backups,
     )  # fmt: skip
-    lap_files = (BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE)
+    lap_files = (*champion_lap, BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE)
     has_records = any((root / name).exists() for name in league_files)
     reason = None
     if has_records and blocks:

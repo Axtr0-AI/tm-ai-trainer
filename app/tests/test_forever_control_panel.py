@@ -565,3 +565,68 @@ def test_a_run_started_outside_the_panel_is_shown_while_it_trains(
     view.child = types.SimpleNamespace(poll=lambda: None)
     follow(view, 2000.0)
     assert view.run_name == "mine"
+
+
+def test_a_new_leagues_replay_is_sized_to_this_pcs_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tmrl_speedrun import replay_budget as budget
+    from tmrl_speedrun.forever_league import SharedLearnerSpec
+    from tmrl_speedrun.shared_learner import observation_dim_for
+    from tmrl_speedrun.this_pc import LEARNER_HERE, LEARNER_WSL, ThisPC
+
+    config = trainer_tool.load_config(
+        ROOT / "configs" / "tmrl-train-qrsac-forever-tickgym-big-calm2-short.toml"
+    )
+    config = dataclasses.replace(
+        config,
+        progress=dataclasses.replace(
+            config.progress, centerline_path=str(ROOT / "tracks" / "tmrl-train" / "centerline.csv")
+        ),
+    )
+    row = budget.replay_row_bytes(observation_dim_for(config, "rays-v1"))
+    said: list[str] = []
+
+    def rows(shared: Any, ram: int) -> int:
+        return trainer_tool.league_replay_rows(
+            shared, config, "rays-v1", 8, said.append, total_bytes=ram * budget.GB
+        )
+
+    monkeypatch.setattr(trainer_tool, "THIS_PC", ThisPC(gpu_learner=LEARNER_HERE))
+    gpu = SharedLearnerSpec("cuda", 4096, 2)
+    # 16 GB, 8 cars and lidar: what fits is recorded, and said.
+    assert rows(gpu, 16) == budget.replay_rows_for(16 * budget.GB, row, cars=8) == 1_952_951
+    assert "The league's replay holds 1,952,951 rows" in said[-1]
+    said.clear()
+    # A PC with memory to spare records nothing: its learner keeps the 3,000,000 of before.
+    assert rows(gpu, 64) == 0 and said == []
+    monkeypatch.setattr(trainer_tool, "THIS_PC", ThisPC(gpu_learner=LEARNER_WSL))
+    monkeypatch.setattr(budget, "wsl_memory_bytes", lambda host, wslconfig=None: host // 2)
+    assert rows(gpu, 64) == 0 and said == []  # in WSL: half of the 64 GB, plenty
+    # A size the person set is kept, with a word when it looks too big for this PC.
+    asked = SharedLearnerSpec("cuda", 4096, 2, replay_rows=1_000_000)
+    assert rows(asked, 16) == 1_000_000
+    big = SharedLearnerSpec("cuda", 4096, 2, replay_rows=20_000_000)
+    assert rows(big, 16) == 20_000_000 and said[-1].startswith("Careful:")
+
+
+def test_a_learner_the_system_ended_is_said_to_have_run_out_of_memory(tmp_path: Path) -> None:
+    from tmrl_speedrun.forever_league import SESSION_FAILED, write_session_end
+
+    assert panel.out_of_memory_words(tmp_path, None) is None  # nothing recorded
+    write_session_end(tmp_path, SESSION_FAILED, "error: every car stopped by itself", 10.0)
+    assert panel.out_of_memory_words(tmp_path, None) is None
+    write_session_end(
+        tmp_path,
+        SESSION_FAILED,
+        "error: the shared learner stopped (exit code -9): the system ended it, most likely "
+        "because the PC ran out of memory. Its replay is sized to fit this PC's memory from its "
+        "next start; start the league again",
+        10.0,
+    )
+    words = panel.out_of_memory_words(tmp_path, None)
+    assert words is not None and "ran out of memory" in words and "sized to fit" in words
+    assert panel.out_of_memory_words(tmp_path, 1e12) is None  # an older record says nothing
+    # The league says it in those words for a learner ended by SIGKILL (-9, or 137 from WSL).
+    source = (ROOT / "tools" / "train_forever.py").read_text(encoding="utf-8")
+    assert "learner.returncode in KILLED_EXIT_CODES" in source and "OUT_OF_MEMORY_WORDS" in source

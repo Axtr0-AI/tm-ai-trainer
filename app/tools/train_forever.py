@@ -144,6 +144,7 @@ from tmrl_speedrun.kill_blocks import (
     sync_with_game,
 )
 from tmrl_speedrun.networks import NETWORKS
+from tmrl_speedrun.replay_budget import KILLED_EXIT_CODES, OUT_OF_MEMORY_WORDS
 from tmrl_speedrun.safe_load import load_state
 from tmrl_speedrun.scout import SHARED_FOLDER, Detour, PracticeBook, SplitTimes
 from tmrl_speedrun.shared_learner import (
@@ -2348,8 +2349,68 @@ def one_learner_refusal(
     return None
 
 
-def create_league(root: Path, args: argparse.Namespace) -> LeagueSpec:
-    """Record a new league: its members, what they drive and where they start from."""
+def league_replay_rows(
+    shared: SharedLearnerSpec,
+    config: ProjectConfig,
+    sight: str | None,
+    cars: int,
+    say: Callable[[str], None],
+    *,
+    total_bytes: int | None = None,
+) -> int:
+    """The replay rows a new league records: what fits the memory where its learner will
+    run (``replay_budget.replay_rows_for``; a learner in WSL has WSL's share of the PC's,
+    half of it unless .wslconfig says otherwise), recorded only when that is less than the
+    3,000,000 of before (0: those). A size asked for (``--learner-replay-rows``) is kept, with
+    a word when it looks too big for this PC. The learner looks again at every start, where
+    it runs, with the graphics card's memory too (tools/shared_learner.py)."""
+
+    from tmrl_speedrun.replay_budget import (
+        GB,
+        HARD_SHARE,
+        MOST_ROWS,
+        describe_rows,
+        replay_row_bytes,
+        replay_rows_for,
+        total_memory_bytes,
+        wsl_memory_bytes,
+    )
+    from tmrl_speedrun.shared_learner import observation_dim_for
+
+    total = total_memory_bytes() if total_bytes is None else total_bytes
+    if total is None:
+        return shared.replay_rows
+    in_wsl = shared.device == "cuda" and THIS_PC.gpu_learner == LEARNER_WSL
+    if in_wsl:
+        total = wsl_memory_bytes(total)
+    row = replay_row_bytes(observation_dim_for(config, sight), config.replay.storage_dtype)
+    where = f"{total / GB:.0f} GB" + (" in WSL" if in_wsl else f", {cars} cars")
+    if shared.replay_rows:
+        most = replay_rows_for(total, row, cars=cars, in_wsl=in_wsl, share=HARD_SHARE, most=None)
+        if shared.replay_rows > most:
+            say(
+                f"Careful: a replay of {describe_rows(shared.replay_rows, row)} is more than "
+                f"this PC's memory ({where}) holds, about {most:,} rows. The learner keeps "
+                "what fits at each start; a smaller --learner-replay-rows (or Replay size on "
+                "the Advanced tab) avoids that."
+            )
+        return shared.replay_rows
+    rows = replay_rows_for(total, row, cars=cars, in_wsl=in_wsl)
+    if rows >= MOST_ROWS:
+        return 0  # the 3,000,000 rows of before fit
+    say(
+        f"The league's replay holds {describe_rows(rows, row)}: what fits this PC's memory "
+        f"({where}, rows of {row:,} bytes), not {MOST_ROWS:,} rows."
+    )
+    return rows
+
+
+def create_league(
+    root: Path, args: argparse.Namespace, say: Callable[[str], None] = print
+) -> LeagueSpec:
+    """Record a new league: its members, what they drive and where they start from.
+    ``say`` is told what is worth a word (the replay's size, where it was fitted to this
+    PC's memory)."""
 
     if read_run_config(root) is not None or (root / STATE_FILE).exists():
         raise SystemExit(
@@ -2534,6 +2595,14 @@ def create_league(root: Path, args: argparse.Namespace) -> LeagueSpec:
         refusal = iqn_continuation_refusal(str(args.source_run), iqn)
         if refusal is not None:
             raise SystemExit(refusal)
+    if shared is not None and iqn is None and ppo is None:
+        # A replay that fits this PC's memory (``replay_budget``), unless one was asked for.
+        rows = league_replay_rows(
+            shared, configs[members[0].config], backend.sight, len(members), say
+        )
+        if rows != shared.replay_rows:
+            shared = dataclasses.replace(shared, replay_rows=rows)
+            spec = dataclasses.replace(spec, shared_learner=shared)
     root.mkdir(parents=True, exist_ok=True)
     if iqn is not None:
         # Frozen with the league: its learner and cars read this copy at every start.
@@ -2881,8 +2950,9 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
     space_warning = check_free_space_to_start(
         in_wsl, shared_learner=saves_learner, cars=saving_cars
     )
+    made_notes: list[str] = []  # what making the league had to say, for its log
     if spec is None:
-        spec = create_league(root, args)
+        spec = create_league(root, args, say=made_notes.append)
     track = resolve_track(root, args)
     configs = load_league_configs(spec, track)
     backend = read_run_backend(root / RUN_FILE)
@@ -2907,6 +2977,8 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
         log(awake_note)
     if space_warning is not None:
         log(space_warning)
+    for note in made_notes:
+        log(note)
     polish_after = args.polish_when_stalled
     if iqn_league and polish_after is not None:
         # The fine-tuning (auto_polish.py) changes a QR-SAC driver's weights only.
@@ -3222,6 +3294,12 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                 # Cars without a learner would drive the same driver for ever. A failure:
                 # nothing asked the learner to end.
                 reason = f"the shared learner stopped (exit code {learner.returncode})"
+                if learner.returncode in KILLED_EXIT_CODES:
+                    # SIGKILL: on Linux and in WSL the system's own way of freeing memory.
+                    reason += (
+                        f": the system ended it, {OUT_OF_MEMORY_WORDS}. Its replay is sized "
+                        "to fit this PC's memory from its next start; start the league again"
+                    )
                 failure = reason
                 aggregator.stop_reason = reason
                 log(f"Stopping: {reason}; see runs/forever/{root.name}/learner-console.log")

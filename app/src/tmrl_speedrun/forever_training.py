@@ -28,6 +28,7 @@ import json
 import math
 import os
 import random
+import shutil
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -108,6 +109,21 @@ STANDARD_START_VARIANT = 0
 # lap from the standard start whatever the laps per side: such a record counts as this one.
 RECORD_PROTOCOL = "standard_start_v1"
 LEGACY_RECORD_PROTOCOL_PREFIX = "start_variants_v1x"
+# A driver's own test lap from the real start that finished (``_keep_test_lap``), kept in its
+# car's folder under the driver's fingerprint (``actor_fingerprint``): its inputs as TICK input
+# text, and a small record written last. The champion's is copied beside the champion
+# (``write_champion_lap``): in a car's or a single run's folder, and in a league's beside its
+# board, so that the champion's own lap from the start can be watched and handed out too.
+TEST_LAP_PREFIX = "test-lap-"
+TEST_LAP_KIND = "tmrl_test_lap_v1"
+CHAMPION_LAP_RECORD = "champion-lap.json"
+CHAMPION_LAP_INPUTS = "champion-lap-inputs.txt"
+CHAMPION_LAP_KIND = "tmrl_champion_lap_v1"
+LAP_PROTOCOL = (
+    "the driver's own deterministic test lap from the standard start (start variant 0, no "
+    "delay), its inputs exported from the simulator and their finish time checked against "
+    "the lap's"
+)
 
 
 class ForeverTrainingError(RuntimeError):
@@ -133,6 +149,7 @@ class ChampionBoard(Protocol):
         learner: dict[str, Any],
         actor_payload: dict[str, Any],
         protocol: str,
+        lap_from: Path | None = None,
     ) -> bool: ...
 
 
@@ -883,6 +900,117 @@ def same_record_protocol(recorded: Any, wanted: str) -> bool:
         return False
     laps = recorded.removeprefix(LEGACY_RECORD_PROTOCOL_PREFIX)
     return laps != recorded and laps.isdigit()
+
+
+def actor_fingerprint(actor_state: Any) -> str:
+    """The SHA-256 of a driver's weights: every tensor's name, type, shape and values. Two
+    drivers with the same fingerprint drive the same, so a lap kept under it is that
+    driver's own."""
+
+    digest = hashlib.sha256()
+    if not isinstance(actor_state, dict):
+        return digest.hexdigest()
+    for name in sorted(actor_state):
+        value = actor_state[name]
+        if hasattr(value, "detach"):
+            tensor = value.detach().cpu().contiguous()
+            try:
+                array = tensor.numpy()
+            except TypeError:  # a type NumPy has no name for
+                array = tensor.float().numpy()
+        else:
+            array = np.asarray(value)
+        digest.update(f"{name}|{array.dtype}|{array.shape}|".encode())
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
+def driver_lap_files(root: Path, fingerprint: str) -> tuple[Path, Path]:
+    """Where a car keeps the test lap from the real start of the driver ``fingerprint``:
+    (its record, its inputs)."""
+
+    stem = f"{TEST_LAP_PREFIX}{fingerprint[:16]}"
+    return root / f"{stem}.json", root / f"{stem}-inputs.txt"
+
+
+def read_driver_lap(root: Path, fingerprint: str) -> tuple[dict[str, Any], Path] | None:
+    """The kept test lap of exactly this driver (its record, its inputs file); ``None`` when
+    the car kept none of it, or the record is not whole."""
+
+    record_file, inputs = driver_lap_files(root, fingerprint)
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    finish = record.get("finish_ms") if isinstance(record, dict) else None
+    if (
+        not isinstance(record, dict)
+        or record.get("kind") != TEST_LAP_KIND
+        or record.get("driver") != fingerprint
+        or record.get("start_variant") != STANDARD_START_VARIANT
+        or isinstance(finish, bool)
+        or not isinstance(finish, int)
+        or finish <= 0
+        or not inputs.is_file()
+    ):
+        return None
+    return record, inputs
+
+
+def remove_champion_lap(root: Path) -> None:
+    """Take away the champion lap kept in ``root``: its record first, so that no reader pairs
+    a record with inputs that are not its lap's."""
+
+    for name in (CHAMPION_LAP_RECORD, CHAMPION_LAP_INPUTS):
+        (root / name).unlink(missing_ok=True)
+
+
+def write_champion_lap(
+    source_root: Path | None, target_root: Path, fingerprint: str, *, champion: dict[str, Any]
+) -> bool:
+    """Put the champion's own lap from the real start beside it in ``target_root``: the test
+    lap the car in ``source_root`` kept of exactly the driver ``fingerprint`` (the champion's
+    weights). Its inputs go in place whole, and its record last, naming the champion it
+    belongs to (``champion``: the board's sequence, or the run's promotion time). Without
+    such a lap nothing is written and a lap kept there before is taken away, so that a lap
+    of another driver never stands beside a new champion. Whether a lap was put there."""
+
+    lap = None if source_root is None else read_driver_lap(source_root, fingerprint)
+    record_file = target_root / CHAMPION_LAP_RECORD
+    inputs_file = target_root / CHAMPION_LAP_INPUTS
+    if lap is None:
+        remove_champion_lap(target_root)
+        return False
+    kept, inputs = lap
+    record = {
+        "kind": CHAMPION_LAP_KIND,
+        "driver": fingerprint,
+        "finish_ms": kept["finish_ms"],
+        "start_variant": STANDARD_START_VARIANT,
+        "inputs": CHAMPION_LAP_INPUTS,
+        "seed": kept.get("seed"),
+        "map_path": kept.get("map_path"),
+        "member": kept.get("member"),
+        "champion": champion,
+        "protocol": LAP_PROTOCOL,
+        "time_semantics": TIME_SEMANTICS,
+    }
+    try:
+        current = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        current = None
+    if current == record and inputs_file.is_file():
+        return True  # already there
+    target_root.mkdir(parents=True, exist_ok=True)
+    record_file.unlink(missing_ok=True)
+    scratch = target_root / f".{CHAMPION_LAP_INPUTS}.{os.getpid()}.tmp"
+    try:
+        shutil.copyfile(inputs, scratch)
+        replace_file(scratch, inputs_file)
+    finally:
+        scratch.unlink(missing_ok=True)
+    atomic_json(record_file, record)
+    return True
 
 
 def _json_safe(value: Any) -> Any:
@@ -2127,10 +2255,13 @@ class ForeverTrainer:
                 )
             observation = result.observation
             if result.terminated or result.truncated:
-                next_reset = self._restart(environment, result.reason or "terminal")
                 finish_ms = (
                     int(result.frame.race_time_ms) - delay_ms if result.reason == "finish" else None
                 )
+                if not delayed and variant == STANDARD_START_VARIANT:
+                    # Before the restart: the simulator gives the inputs since the reset.
+                    self._keep_test_lap(environment, driver, role, finish_ms)
+                next_reset = self._restart(environment, result.reason or "terminal")
                 if finish_ms is not None and self.remote is not None and rows:
                     self.remote.send(rows)
                     self.remote.flush(finished=True, lap_ms=finish_ms)
@@ -2138,6 +2269,86 @@ class ForeverTrainer:
                     LapResult(role, str(result.reason), steps, finish_ms, self.nonfinish_ms),
                     next_reset,
                 )
+
+    def _keep_test_lap(
+        self, environment: Any, driver: _ActorDriver, role: str, finish_ms: int | None
+    ) -> None:
+        """Keep the inputs of a test lap the driver just drove from the real start, under the
+        driver's fingerprint (``driver_lap_files``), where the simulator can give them (a gym)
+        and the lap finished. Kept only when the inputs it gives finish in the lap's own
+        time; written whole, the record last. A lap of this driver that did not finish now,
+        or whose inputs do not give its time, takes away what was kept of it before. Only
+        this, the AI's own deterministic lap, is kept: never one from a later start."""
+
+        export = getattr(environment, "export_lap", None)
+        if not callable(export) or not _start_variants_supported(environment):
+            return
+        try:
+            fingerprint = actor_fingerprint(driver.actor.state_dict())
+            record_file, inputs = driver_lap_files(self.root, fingerprint)
+            record_file.unlink(missing_ok=True)  # what was kept of this driver is replaced
+            if finish_ms is None:
+                inputs.unlink(missing_ok=True)
+                return
+            scratch = self.root / f".{inputs.name}.{os.getpid()}.tmp"
+            try:
+                exported = export(scratch)
+                if exported is None or int(exported) != int(finish_ms):
+                    inputs.unlink(missing_ok=True)
+                    self.log(
+                        f"  [test lap] its inputs give {exported} ms, not the lap's {finish_ms} "
+                        "ms: not kept"
+                    )
+                    return
+                replace_file(scratch, inputs)
+            finally:
+                scratch.unlink(missing_ok=True)
+            settings = getattr(environment, "settings", None)
+            map_path = getattr(settings, "map_path", None)
+            atomic_json(
+                record_file,
+                {
+                    "kind": TEST_LAP_KIND,
+                    "driver": fingerprint,
+                    "role": role,
+                    "finish_ms": int(finish_ms),
+                    "start_variant": STANDARD_START_VARIANT,
+                    "inputs": inputs.name,
+                    "seed": getattr(settings, "seed", None),
+                    "map_path": None if map_path is None else str(map_path),
+                    "member": self.root.name,
+                    "training_episode": self.counters.training_episodes,
+                    "at_utc": _now_utc(),
+                    "protocol": LAP_PROTOCOL,
+                },
+            )
+        except Exception as exc:  # keeping a lap must never stop the training
+            self.log(f"  [test lap] its inputs could not be kept: {type(exc).__name__}: {exc}")
+
+    def _sync_champion_lap(self) -> None:
+        """After a test: the champion's own lap from the real start beside it in this run's
+        folder (``write_champion_lap``), or none when this car kept no lap of exactly these
+        weights; and the kept laps of drivers that are neither the champion nor the one
+        learning now are let go."""
+
+        try:
+            champion = actor_fingerprint(self.champion_state["actor"])
+            write_champion_lap(
+                self.root,
+                self.root,
+                champion,
+                champion={"promoted_at_utc": self.champion_record.get("promoted_at_utc")},
+            )
+            keep = {
+                path.name
+                for fingerprint in (champion, actor_fingerprint(self.learner.actor.state_dict()))
+                for path in driver_lap_files(self.root, fingerprint)
+            }
+            for path in self.root.glob(f"{TEST_LAP_PREFIX}*"):
+                if path.name not in keep:
+                    path.unlink(missing_ok=True)
+        except Exception as exc:  # an extra file must never stop the training
+            self.log(f"The champion's lap could not be kept beside it: {type(exc).__name__}: {exc}")
 
     def _eval_block(
         self,
@@ -2271,6 +2482,7 @@ class ForeverTrainer:
         )
         # Publish before logging the test, so the league's board is never behind a test.
         self._league_sync(promoted=evidence["decision"] == "promote")
+        self._sync_champion_lap()  # the champion as it now stands (promoted, adopted or kept)
         self._event(
             "evaluation",
             **evidence,
@@ -2386,6 +2598,9 @@ class ForeverTrainer:
                 learner=self.champion_state,
                 actor_payload=self._champion_actor_payload(),
                 protocol=league.protocol,
+                # The champion's own lap from the real start goes beside it, if this car
+                # kept one of exactly these weights (``write_champion_lap``).
+                lap_from=self.root,
             ):
                 self.log(
                     f"League: this champion ({own / 1000:.3f}s) is the fastest so far"

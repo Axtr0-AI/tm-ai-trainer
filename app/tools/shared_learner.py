@@ -12,6 +12,7 @@ controller stops touching its heartbeat file.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -170,6 +171,83 @@ def take_over_replay_kept_by_name(
     return True
 
 
+def replay_capacity(
+    args: argparse.Namespace,
+    config: Any,
+    root: Path,
+    log: Callable[[str], None],
+    *,
+    total_bytes: int | None = None,
+    card_free_bytes: float | None = None,
+) -> int:
+    """How many rows this session's replay holds: what fits the memory where the learner
+    runs (``replay_budget.replay_rows_for``: in WSL, WSL's own; with the replay on the
+    graphics card, its free memory too), at most 3,000,000, when the league records no size
+    of its own. A size it records (set by the person) is kept unless this PC's memory could
+    not hold it at all (``HARD_SHARE``): the system would end the learner as it filled, and
+    again at every start while it read the replay back. Said in words when it is less than
+    asked. IQN keeps the size in its settings, and PPO no replay."""
+
+    from tmrl_speedrun.forever_league import read_league_spec
+    from tmrl_speedrun.forever_training import RUN_FILE
+    from tmrl_speedrun.replay_budget import (
+        GB,
+        HARD_SHARE,
+        describe_rows,
+        replay_row_bytes,
+        replay_rows_for,
+        running_in_wsl,
+        total_memory_bytes,
+    )
+    from tmrl_speedrun.shared_learner import DEFAULT_CAPACITY, observation_dim_for
+
+    asked = args.capacity
+    if args.method in ("iqn", "ppo"):
+        return DEFAULT_CAPACITY if asked is None else int(asked)
+    total = total_memory_bytes() if total_bytes is None else total_bytes
+    if total is None:
+        return DEFAULT_CAPACITY if asked is None else int(asked)  # nothing to go by
+    try:
+        spec = read_league_spec(root / RUN_FILE)
+    except Exception:  # an unreadable record: count the most cars a league has
+        spec = None
+    cars = 10 if spec is None else len(spec.members)
+    if card_free_bytes is None and args.replay_on_card and args.device == "cuda":
+        with contextlib.suppress(Exception):
+            import torch
+
+            card_free_bytes = float(torch.cuda.mem_get_info()[0])
+    row = replay_row_bytes(observation_dim_for(config, args.sight), config.replay.storage_dtype)
+    wsl = running_in_wsl()
+    where = (
+        f"{total / GB:.0f} GB in WSL"
+        if wsl
+        else f"{total / GB:.0f} GB, with {cars} car{'s' if cars != 1 else ''} beside the learner"
+    ) + (", and the replay on the graphics card" if card_free_bytes is not None else "")
+    if asked is None:
+        rows = replay_rows_for(total, row, cars=cars, in_wsl=wsl, card_free_bytes=card_free_bytes)
+        if rows < DEFAULT_CAPACITY:
+            log(
+                f"This PC's memory ({where}) holds a replay of {describe_rows(rows, row)}, "
+                f"rows of {row:,} bytes: the league's replay is that size, not "
+                f"{DEFAULT_CAPACITY:,} rows, so that the system does not end the learner "
+                "(exit code -9) as it fills."
+            )
+        return rows
+    most = replay_rows_for(
+        total, row, cars=cars, in_wsl=wsl, card_free_bytes=card_free_bytes,
+        share=HARD_SHARE, most=None,
+    )  # fmt: skip
+    if int(asked) > most:
+        log(
+            f"The league's replay is set to {int(asked):,} rows, but this PC's memory ({where}) "
+            f"holds about {most:,}: it holds {describe_rows(most, row)} this session, so "
+            "that the system does not end the learner (exit code -9) as it fills."
+        )
+        return most
+    return int(asked)
+
+
 def run_ppo_learner(args: argparse.Namespace, config: Any, root: Path, log: Console) -> int:
     """The learner of a PPO league (algorithms/ppo.py, experimental). It keeps no replay, so
     there is none to bring back or wait for: it goes on from its own saved state (driver,
@@ -250,7 +328,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", required=True, help="the cars' config, relative to the project")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--batch", type=int, default=4096)
-    parser.add_argument("--capacity", type=int, default=3_000_000)
+    parser.add_argument(
+        "--capacity",
+        type=int,
+        default=None,
+        help=(
+            "the replay's rows, as the league records them (default: what fits this PC's "
+            "memory, at most 3,000,000; replay_budget.py)"
+        ),
+    )
     parser.add_argument("--track", default=None, help="the league's track, if it has one")
     parser.add_argument(
         "--sight", default=None, help="the sight the league's cars have, if any (sight.py)"
@@ -432,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             root,
             device=args.device,
             batch_size=args.batch,
-            capacity=args.capacity,
+            capacity=replay_capacity(args, config, root, log),
             average_decay=args.average,
             explore_until_champion=args.explore,
             lean_update=args.lean_update,

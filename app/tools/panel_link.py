@@ -466,7 +466,9 @@ class PanelSource:
         return tests_message(queues, self.panel.track_labels()), events
 
     def maps(self) -> Message:
-        return maps_message(map_records(self.panel.tracks(), scan_runs(PROJECT_ROOT)))
+        # With the project's folder, so that a champion's own lap from the start counts as
+        # a single lap too (as on the panel's Maps page).
+        return maps_message(map_records(self.panel.tracks(), scan_runs(PROJECT_ROOT), PROJECT_ROOT))
 
     def everything(self) -> list[Message]:
         facts, seen = self.facts()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import importlib.util
 import json
@@ -291,6 +292,7 @@ def test_a_league_records_its_shared_learner() -> None:
         SharedLearnerSpec(batch_size=8)
 
 
+@pytest.mark.usefixtures("big_pc")
 def test_the_trainer_starts_a_shared_learner_league(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -556,6 +558,7 @@ def test_testing_cars_can_drive_an_averaged_driver(tmp_path: Path) -> None:
         SharedLearnerSpec(average_decay=0.2)
 
 
+@pytest.mark.usefixtures("big_pc")
 def test_a_gpu_league_can_continue_another_gpu_leagues_learner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -815,3 +818,135 @@ def test_a_long_finished_lap_reaches_the_learner_whole_and_kept_apart(tmp_path: 
     [(count, packed, tag)] = car._pending
     assert (count, tag) == (5_000, shared_learner.TAG_FINISHED)
     assert shared_learner.chunk_lap_ms(packed) == 250_000
+
+
+def test_a_replay_is_sized_to_fit_the_memory_where_the_learner_runs(tmp_path: Path) -> None:
+    from tmrl_speedrun import replay_budget as budget
+
+    gb = budget.GB
+    # A row: two observations (float32 here), its action, reward and the reward's parts,
+    # and three one-byte columns.
+    plain, lidar = budget.replay_row_bytes(136), budget.replay_row_bytes(189)
+    assert plain == 2 * 136 * 4 + 12 + 4 + 3 + 4 * len(REWARD_COMPONENTS) == 1_147
+    assert lidar == 1_571 and budget.replay_row_bytes(189, "float16") == lidar - 2 * 189 * 2
+    # PCs of 8, 16, 32 and 64 GB with 4, 8 and 16 cars beside the learner: the rows that fit.
+    expected = {
+        plain: {8: (200_000,) * 3, 16: (3_000_000, 2_748_811, 1_251_002)},
+        lidar: {8: (200_000,) * 3, 16: (2_499_732, 1_952_951, 859_388)},
+    }  # fmt: skip
+    for row, by_ram in expected.items():
+        for ram in (8, 16, 32, 64):
+            rows = by_ram.get(ram, (3_000_000,) * 3)
+            found = tuple(budget.replay_rows_for(ram * gb, row, cars=cars) for cars in (4, 8, 16))
+            assert found == rows, (row, ram)
+    # A learner in WSL counts WSL's memory, half the PC's unless .wslconfig says otherwise,
+    # and the cars run outside it: a 64 GB PC keeps its 3,000,000 rows, also with lidar.
+    assert budget.wsl_memory_bytes(64 * gb, tmp_path / "none") == 32 * gb
+    assert budget.replay_rows_for(32 * gb, lidar, cars=8, in_wsl=True) == 3_000_000
+    config = tmp_path / ".wslconfig"
+    config.write_text("[wsl2]\nprocessors=8\nmemory=12GB\n", encoding="utf-8")
+    assert budget.wsl_memory_bytes(64 * gb, config) == 12 * gb
+    config.write_text("[other]\nmemory=4GB\n", encoding="utf-8")
+    assert budget.wsl_memory_bytes(64 * gb, config) == 32 * gb
+    # With the replay on the graphics card, its free memory limits it too.
+    on_card = budget.replay_rows_for(64 * gb, lidar, cars=8, card_free_bytes=4 * gb)
+    assert on_card == int((4 - 1.5) * gb * 0.8 // lidar) - 200_000
+    # A size the person set is kept unless the PC could not hold it at all (no 3M top).
+    hard = budget.replay_rows_for(64 * gb, lidar, cars=8, share=budget.HARD_SHARE, most=None)
+    assert hard > 20_000_000
+    assert budget.describe_rows(1_952_951, lidar) == "1,952,951 rows (about 2.9 GB)"
+
+
+@pytest.mark.usefixtures("big_pc")
+def test_the_learner_holds_what_fits_and_keeps_a_size_the_person_set(tmp_path: Path) -> None:
+    from tmrl_speedrun import replay_budget as budget
+
+    module = importlib.util.spec_from_file_location(
+        "shared_learner_tool_budget", ROOT / "tools" / "shared_learner.py"
+    )
+    assert module is not None and module.loader is not None
+    tool = importlib.util.module_from_spec(module)
+    sys.modules[module.name] = tool
+    module.loader.exec_module(tool)
+    config = _config()
+    lines: list[str] = []
+
+    def capacity(asked: int | None, ram: int, **kwargs: Any) -> int:
+        args = argparse.Namespace(
+            capacity=asked, method="qrsac", replay_on_card=False, device="cpu", sight="rays-v1"
+        )
+        return tool.replay_capacity(
+            args, config, tmp_path, lines.append, total_bytes=ram * budget.GB, **kwargs
+        )
+
+    row = budget.replay_row_bytes(
+        shared_learner.observation_dim_for(config, "rays-v1"), config.replay.storage_dtype
+    )
+    fits = budget.replay_rows_for(16 * budget.GB, row, cars=10)
+    assert capacity(None, 16) == fits < 3_000_000  # no league record here: 10 cars counted
+    assert "holds a replay of" in lines[-1] and "exit code -9" in lines[-1]
+    lines.clear()
+    assert capacity(None, 64) == 3_000_000 and lines == []  # a big PC: as before
+    assert capacity(1_000_000, 16) == 1_000_000 and lines == []  # set by the person: kept
+    most = budget.replay_rows_for(16 * budget.GB, row, cars=10, share=budget.HARD_SHARE, most=None)
+    assert capacity(20_000_000, 16) == most  # ... unless the PC could never hold it
+    assert "is set to 20,000,000 rows" in lines[-1]
+    # IQN keeps the size in its settings: nothing is changed for it.
+    iqn = argparse.Namespace(
+        capacity=None, method="iqn", replay_on_card=False, device="cpu", sight=None
+    )
+    assert tool.replay_capacity(iqn, config, tmp_path, lines.append, total_bytes=1) == 3_000_000
+
+
+def test_a_saved_replay_larger_than_the_ring_gives_back_its_newest_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    saved = SharedLearner(config, OBS, tmp_path / "a", batch_size=64, capacity=500)
+    for rows in (_rows(300), _rows(400, start=300)):  # 700 rows: the ring came round once
+        spool = RowSpool()
+        spool.add(rows)
+        packed = spool.take()
+        assert packed is not None
+        add_chunk(saved.replay, read_chunk(packed))
+    assert (saved.replay.size, saved.replay.position) == (500, 200)
+    folder = tmp_path / "cache"
+    saved.save_replay(folder, "state-1")
+    meta = json.loads((folder / shared_learner.REPLAY_CACHE_META).read_text(encoding="utf-8"))
+    assert (meta["position"], meta["capacity"]) == (200, 500)
+    # In pieces (here of 64 rows), and only the newest 300, in the order they came in.
+    monkeypatch.setattr(shared_learner, "CARD_LOAD_ROWS", 64)
+    lines: list[str] = []
+    small = SharedLearner(
+        config, OBS, tmp_path / "b", batch_size=64, capacity=300, log=lines.append
+    )
+    assert small.load_replay(folder, "state-1") == 300
+    assert small.replay.rewards[:300].tolist() == [float(index) for index in range(400, 700)]
+    assert any("the newest 300 are taken back" in line for line in lines)
+    # A save from before it said where its ring had come to: rows are still taken back.
+    del meta["position"]
+    (folder / shared_learner.REPLAY_CACHE_META).write_text(json.dumps(meta), encoding="utf-8")
+    old = SharedLearner(config, OBS, tmp_path / "c", batch_size=64, capacity=300)
+    assert old.load_replay(folder, "state-1") == 300
+    # A ring large enough takes them all, as before.
+    whole = SharedLearner(config, OBS, tmp_path / "d", batch_size=64, capacity=500)
+    assert whole.load_replay(folder, "state-1") == 500
+
+
+def test_a_replay_on_the_card_is_saved_a_piece_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tmrl_speedrun.card_replay import CardReplayBuffer
+
+    pytest.importorskip("torch")
+    card = CardReplayBuffer(200, OBS, device="cpu", seed=3)
+    spool = RowSpool()
+    spool.add(_rows(150))
+    packed = spool.take()
+    assert packed is not None
+    add_chunk(card, read_chunk(packed))
+    monkeypatch.setattr(shared_learner, "CARD_LOAD_ROWS", 40)
+    for name in shared_learner.CHUNK_FIELDS:
+        path = tmp_path / f"{name}.npy"
+        shared_learner.save_rows(path, card, name)
+        assert np.array_equal(np.load(path), card.rows(name)), name

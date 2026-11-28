@@ -329,11 +329,15 @@ def test_a_saved_replay_goes_back_onto_the_card_or_into_ram(
     in_ram = make("again-ram")
     assert on_card.restore(saved, cache) == (True, 500)
     assert in_ram.restore(saved, cache) == (True, 500)
+    came_round = card.replay.position  # the saved ring had come round to here
+    assert came_round == 100
     for restored in (on_card, in_ram):
-        # Every row is back in its slot (the ring's write position starts again at the
-        # front after a restart, on a card as in RAM).
+        # Every row is back, in the order the rows came in (the ring's write position starts
+        # again at the front after a restart, on a card as in RAM).
         for name in FIELDS:
-            assert np.array_equal(stored_rows(restored.replay, name), card.replay.rows(name))
+            rows = card.replay.rows(name)
+            in_order = np.concatenate((rows[came_round:], rows[:came_round]))
+            assert np.array_equal(stored_rows(restored.replay, name), in_order)
             assert np.array_equal(stored_rows(restored.finished, name), card.finished.rows(name))
         assert restored.rows == card.rows == 600 and restored.updates == done
     _assert_same_rows(in_ram.replay, on_card.replay)

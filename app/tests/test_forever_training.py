@@ -1926,3 +1926,123 @@ def test_a_source_replay_named_with_the_same_blocks_is_reused(
     )
     assert trainer.replay.size == 64
     assert any("Reused 64 replay rows" in line for line in lines)
+
+
+class ExportingGame(RepeatableGame):
+    """A repeatable game that gives a race's inputs since its reset, as a gym does."""
+
+    def __init__(self, project_config: Any, base_times_ms: dict[int, int]) -> None:
+        super().__init__(project_config, base_times_ms)
+        self.export_gives_ms: int | None = None  # set: the inputs give another time
+
+    def export_lap(self, path: Path) -> int | None:
+        Path(path).write_text(f"lap {self.lap} late {self.late_ms}\n", encoding="utf-8")
+        if not self.frame.finished:
+            return None
+        return self.export_gives_ms or int(self.frame.race_time_ms)
+
+
+# Test 1 (champion first): start 0 (laps 3-4), start 1 (5-6); the candidate leads, so the
+# re-test drives starts 2 and 3 (laps 7-10), and the candidate is promoted.
+_LAP_TIMES = {3: 54_000, 4: 53_900, 5: 54_200, 6: 54_000, 7: 54_100, 8: 54_050, 9: 53_800,
+              10: 54_150}  # fmt: skip
+
+
+def _kept_laps(root: Path) -> dict[str, str]:
+    """The inputs of the test laps a car keeps, by driver."""
+
+    laps = {}
+    for record in root.glob(f"{forever.TEST_LAP_PREFIX}*.json"):
+        kept = json.loads(record.read_text(encoding="utf-8"))
+        laps[kept["driver"]] = (root / kept["inputs"]).read_text(encoding="utf-8")
+    return laps
+
+
+def test_the_winning_drivers_test_lap_from_the_real_start_becomes_the_champion_lap(
+    forever_config: Any, project_config: Any, tmp_path: Path
+) -> None:
+    trainer = _seed(forever_config, tmp_path)
+    game = ExportingGame(project_config, _LAP_TIMES)
+    trainer.run(game, stop_requested=lambda: trainer.counters.eval_blocks >= 2)
+    assert trainer.counters.promotions == 1
+    run = tmp_path / "run"
+    champion = forever.actor_fingerprint(trainer.champion_state["actor"])
+    # Its own lap from the real start (lap 4, 53.9 s) stands beside the new champion: the
+    # inputs the simulator gave, and a record that names this very driver.
+    record = json.loads((run / forever.CHAMPION_LAP_RECORD).read_text(encoding="utf-8"))
+    assert (record["driver"], record["finish_ms"], record["start_variant"]) == (champion, 53_900, 0)
+    assert record["champion"] == {"promoted_at_utc": trainer.champion_record["promoted_at_utc"]}
+    assert record["kind"] == forever.CHAMPION_LAP_KIND and "start variant 0" in record["protocol"]
+    assert (run / forever.CHAMPION_LAP_INPUTS).read_text(encoding="utf-8") == "lap 4 late 0\n"
+    # Only laps from the real start were kept (never one of the later starts, laps 5-10),
+    # and only the champion's (which is the learner's too, just after the promotion).
+    assert _kept_laps(run) == {champion: "lap 4 late 0\n"}
+    assert not list(run.glob(".*.tmp"))
+
+
+def test_a_lap_whose_inputs_do_not_give_its_time_is_not_kept(
+    forever_config: Any, project_config: Any, tmp_path: Path
+) -> None:
+    trainer = _seed(forever_config, tmp_path)
+    lines: list[str] = []
+    trainer.log = lines.append
+    game = ExportingGame(project_config, _LAP_TIMES)
+    game.export_gives_ms = 1  # the inputs would finish in another time
+    trainer.run(game, stop_requested=lambda: trainer.counters.eval_blocks >= 2)
+    run = tmp_path / "run"
+    assert _kept_laps(run) == {}
+    assert not (run / forever.CHAMPION_LAP_RECORD).exists()
+    assert any("not kept" in line for line in lines)
+
+
+def test_a_league_champion_gets_its_own_lap_and_never_another_drivers(
+    forever_config: Any, project_config: Any, tmp_path: Path
+) -> None:
+    from tmrl_speedrun.forever_league import FileChampionBoard
+
+    league = tmp_path / "league"
+    league.mkdir()
+    board = FileChampionBoard(league)
+    car = _league_member(forever_config, tmp_path, "a", 1, board)
+    car.run(
+        ExportingGame(project_config, _LAP_TIMES),
+        stop_requested=lambda: car.counters.eval_blocks >= 2,
+    )
+    published = board.read()
+    assert published is not None and published["member"] == "a"
+    record = json.loads((league / forever.CHAMPION_LAP_RECORD).read_text(encoding="utf-8"))
+    assert record["champion"] == {"sequence": published["sequence"], "member": "a"}
+    assert record["driver"] == forever.actor_fingerprint(car.champion_state["actor"])
+    assert record["finish_ms"] == 53_900 and record["member"] == "a"
+    assert (league / forever.CHAMPION_LAP_INPUTS).read_text(encoding="utf-8") == "lap 4 late 0\n"
+    # A car that kept a lap, but of another driver (a remembered lap of an earlier champion,
+    # say), hands nothing over: the lap beside the board is taken away with the champion.
+    other = {"w": torch.ones(2)}
+    assert board.publish(
+        member="b", time_ms=50_000.0, learner={}, actor_payload={"actor": other},
+        protocol=published["protocol"], lap_from=tmp_path / "a",
+    )  # fmt: skip
+    assert not (league / forever.CHAMPION_LAP_RECORD).exists()
+    assert not (league / forever.CHAMPION_LAP_INPUTS).exists()
+    # Its own lap, kept by its car, goes beside it.
+    fingerprint = forever.actor_fingerprint(other)
+    kept, inputs = forever.driver_lap_files(tmp_path / "b", fingerprint)
+    kept.parent.mkdir()
+    inputs.write_text("lap b\n", encoding="utf-8")
+    kept.write_text(json.dumps({
+        "kind": forever.TEST_LAP_KIND, "driver": fingerprint, "finish_ms": 49_000,
+        "start_variant": 0, "inputs": inputs.name,
+    }), encoding="utf-8")  # fmt: skip
+    assert board.publish(
+        member="b", time_ms=49_500.0, learner={}, actor_payload={"actor": other},
+        protocol=published["protocol"], lap_from=tmp_path / "b",
+    )  # fmt: skip
+    record = json.loads((league / forever.CHAMPION_LAP_RECORD).read_text(encoding="utf-8"))
+    assert record["finish_ms"] == 49_000 and record["champion"]["member"] == "b"
+    assert (league / forever.CHAMPION_LAP_INPUTS).read_text(encoding="utf-8") == "lap b\n"
+    # A champion published with no car's lap at all leaves no lap of the one before.
+    assert board.publish(
+        member="c", time_ms=40_000.0, learner={}, actor_payload={"actor": {"w": torch.zeros(2)}},
+        protocol=published["protocol"],
+    )  # fmt: skip
+    assert not (league / forever.CHAMPION_LAP_RECORD).exists()
