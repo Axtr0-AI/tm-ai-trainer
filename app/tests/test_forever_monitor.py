@@ -256,3 +256,28 @@ def test_a_champion_has_a_time_only_once_it_finishes_every_test_lap() -> None:
     assert [test.standing_champion_s is None for test in monitor.tests] == [
         True, True, False, False,
     ]  # fmt: skip
+
+
+def test_a_long_maps_champion_time_counts_up_to_its_runs_own_nonfinish_score() -> None:
+    # A test with no lap list (an odd record) is judged by its mean alone: under 120 s for
+    # a run from before the score was written, under the run's own on a long map.
+    old = RunMonitor(Path("unused"))
+    event = _test_event([1], [1]) | {
+        "candidate_ms": [], "champion_ms": [],
+        "candidate_mean_ms": 150_000.0, "champion_mean_ms": 150_000.0,
+    }  # fmt: skip
+    old._ingest(json.dumps(event).encode())
+    assert old.tests[0].nonfinish_ms == 120_000 and old.tests[0].champion_finished is False
+    # From the run's status, or from the test's own record.
+    long = RunMonitor(Path("unused"))
+    long.status = {"nonfinish_score_ms": 300_000}
+    long._ingest(json.dumps(event).encode())
+    assert long.tests[0].nonfinish_ms == 300_000 and long.tests[0].champion_finished
+    assert long.latest_champion_mean_s() == pytest.approx(150.0)
+    own = RunMonitor(Path("unused"))
+    own._ingest(json.dumps(event | {"nonfinish_score_ms": 300_000}).encode())
+    assert own.tests[0].champion_finished
+    # A lap that did not finish stays no time, however long the map.
+    laps: list[int | None] = [150_000, None]
+    long._ingest(json.dumps(_test_event(laps, laps) | {"nonfinish_score_ms": 300_000}).encode())
+    assert not long.tests[1].champion_finished

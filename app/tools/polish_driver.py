@@ -47,11 +47,13 @@ import argparse
 import json
 import math
 import multiprocessing
+import os
 import queue
 import statistics
 import sys
 import time
 import traceback
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -588,6 +590,42 @@ def scan(args: argparse.Namespace) -> int:
     return 0
 
 
+SEARCH_FIELDS = ("center", "best", "best_ms", "size", "round", "laps", "part")
+
+
+def save_search(path: Path, **arrays: Any) -> None:
+    """Write the search's state whole or not at all. np.savez writes into the file it is
+    given, so a hard stop or a power cut in the middle of a save would leave a broken file
+    as the only one; here it goes to a temporary file first and is then put in place."""
+
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("wb") as handle:  # a handle: savez adds ".npz" to other names
+        np.savez(handle, **arrays)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def read_search(path: Path) -> dict[str, Any]:
+    """The saved search, every field read; a file that cannot be read stops the run with
+    words on what to do, instead of starting the search again over a better best.pt."""
+
+    try:
+        with np.load(path) as kept:
+            saved = {name: kept[name] for name in kept.files}
+    except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile) as exc:
+        problem = f"{type(exc).__name__}: {exc}"
+    else:
+        missing = [name for name in SEARCH_FIELDS if name not in saved]
+        if not missing:
+            return saved
+        problem = f"it lacks {', '.join(missing)}"
+    raise SystemExit(
+        f"the saved search {path} cannot be read ({problem}). Move it aside to start this "
+        "stage's search again; best.pt keeps the best driver found so far."
+    )
+
+
 def save_driver(
     folder: Path,
     name: str,
@@ -627,10 +665,10 @@ def polish(args: argparse.Namespace) -> int:
     round_number, laps_driven, since_best = 0, 0, 0
     best_values, best_ms = center.copy(), math.inf
     if getattr(args, "continue"):
-        kept = np.load(folder / STATE_FILE)
+        kept = read_search(folder / STATE_FILE)
         if str(kept["part"]) != args.part or kept["center"].size != center.size:
             raise SystemExit("the saved search was over another part of the driver")
-        saved_kind = str(kept["kind"]) if "kind" in kept.files else "delayed"
+        saved_kind = str(kept["kind"]) if "kind" in kept else "delayed"
         if saved_kind != kind:
             raise SystemExit("the saved search timed its laps on the other kind of start")
         center, best_values = kept["center"].astype(np.float32), kept["best"].astype(np.float32)
@@ -746,7 +784,7 @@ def polish(args: argparse.Namespace) -> int:
                     # No better driver for a while: go back to the best and take smaller steps.
                     center, size, since_best = best_values.copy(), size * args.shrink, 0
                     print(f"  back to the best driver; size now {size:g}", flush=True)
-                np.savez(
+                save_search(
                     folder / STATE_FILE, center=center, best=best_values, best_ms=best_ms,
                     size=size, round=round_number, laps=laps_driven, part=args.part, kind=kind,
                 )  # fmt: skip
@@ -815,10 +853,16 @@ def lap(args: argparse.Namespace) -> int:
         copies = sorted(value for tag, value in times.items() if tag != "own")
         fastest = min(times, key=lambda tag: times[tag])
         own = times.get("own")
+        # Only the driver itself may have finished: then it is the lap kept, and no copy
+        # has a middle or fastest time to show.
+        spread = (
+            f"middle {statistics.median(copies) / 1000:.3f} s, fastest {copies[0] / 1000:.3f} s"
+            if copies
+            else "none to compare"
+        )
         print(
             f"the driver itself: {'did not finish' if own is None else f'{own / 1000:.3f} s'}; "
-            f"{len(copies)} of {args.copies} copies finished: "
-            f"middle {statistics.median(copies) / 1000:.3f} s, fastest {copies[0] / 1000:.3f} s"
+            f"{len(copies)} of {args.copies} copies finished: {spread}"
         )
         note.update(copies=args.copies, size=args.size, copy_seed=args.seed, own_ms=own)
         if fastest != "own":

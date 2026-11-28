@@ -11,7 +11,9 @@ zip file (``/api/trainer/download``). An update is four steps, each its own func
     apply     unpack into ``.update/staging-<version>/``, then move the old folders into
               ``.update/backup-.../`` and the new ones in; a failure puts everything back
 
-``rollback`` puts the newest backup back. ``install`` runs fetch, plan and apply in a row.
+``rollback`` puts the newest backup back. ``install`` runs fetch, plan and apply in a row,
+reading the downloaded zip into memory once: the bytes whose SHA-256 (and signature) were
+checked are the very bytes that are planned and unpacked.
 
 Everything that arrives over the network is treated as hostile: the sizes, the shape of the
 answer, the names and sizes inside the zip. Nothing from the zip is run or imported here, no
@@ -35,6 +37,7 @@ import hashlib
 import hmac
 import http.client
 import importlib
+import io
 import json
 import os
 import re
@@ -42,6 +45,7 @@ import shutil
 import ssl
 import stat
 import struct
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -205,6 +209,9 @@ class Plan:
     files: tuple[tuple[str, int], ...]  # (path inside the folder, bytes) of what is unpacked
     replaced: tuple[str, ...]  # the folders and root files that are swapped, each whole
     left_out: tuple[str, ...]  # paths in the zip that an update may not put in place
+    # The SHA-256 of the zip's bytes that were checked (through ``install``: the signed
+    # one). ``apply`` unpacks only bytes with this fingerprint.
+    sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -576,7 +583,9 @@ def fetch(
     _checked_offer(update)
     folder = _update_folder(Path(root))
     target = folder / f"{TOP_FOLDER}-{update.version}.zip"
-    part = target.with_name(target.name + ".part")
+    # A name of this attempt's own: no other attempt writes or deletes it (``_tidy`` clears
+    # what one that ended badly left).
+    part = target.with_name(f"{target.name}.{os.getpid()}-{os.urandom(4).hex()}.part")
     digest = hashlib.sha256()
     kept = False
     try:
@@ -730,9 +739,10 @@ def _entry_parts(info: zipfile.ZipInfo, wrapped: bool = False) -> tuple[tuple[st
 
 
 def _scan(
-    archive: zipfile.ZipFile, zip_path: Path, version: str
+    archive: zipfile.ZipFile, zip_path: Path, version: str, sha256: str
 ) -> tuple[Plan, dict[str, zipfile.ZipInfo]]:
-    """Check every name in an open zip; the plan, and each planned file's entry."""
+    """Check every name in an open zip (of the bytes whose SHA-256 is ``sha256``); the
+    plan, and each planned file's entry."""
 
     entries = archive.infolist()
     if len(entries) > MAX_ENTRIES:
@@ -796,18 +806,22 @@ def _scan(
             f"not the announced {version}."
         )
     files = tuple((path, info.file_size) for path, info in planned.items())
-    return Plan(zip_path, version, files, tuple(replaced), tuple(left_out)), planned
+    checked = Plan(zip_path, version, files, tuple(replaced), tuple(left_out), sha256)
+    return checked, planned
 
 
-def plan(zip_path: str | Path, root: str | Path, version: str) -> Plan:
-    """Decide from a zip's names what an update would replace. Nothing is unpacked.
+def _read_zip(zip_path: Path) -> bytes:
+    """The whole zip, read once into memory. It is checked, planned and unpacked from these
+    bytes, so nothing done to the file on the disk afterwards can change what goes in."""
 
-    ``version`` is the version ``check`` announced: the zip's own ``version.json`` must say
-    the same, and it must be newer than this folder's. Raises ``UpdateError``, naming the
-    reason, if any name in the zip is unsafe or the zip is not what was announced.
-    """
+    with zip_path.open("rb") as handle:
+        data = handle.read(MAX_ZIP_BYTES + 1)
+    if len(data) > MAX_ZIP_BYTES:
+        raise UpdateError(f"The download was refused: it is over {megabytes(MAX_ZIP_BYTES)}.")
+    return data
 
-    zip_path = Path(zip_path)
+
+def _newer_or_refused(root: str | Path, version: str) -> None:
     if version_key(version) is None:
         raise UpdateError("The download was refused: its version is not a dotted number.")
     installed = installed_version(root)
@@ -816,15 +830,39 @@ def plan(zip_path: str | Path, root: str | Path, version: str) -> Plan:
             f"Version {version} is not newer than this folder's ({installed or 'unknown'}); "
             "an older version is never put in place."
         )
+
+
+def _plan_of(data: bytes, zip_path: Path, root: str | Path, version: str) -> Plan:
+    """``plan`` of a zip's bytes, already read into memory."""
+
+    _newer_or_refused(root, version)
     try:
-        if zip_path.stat().st_size > MAX_ZIP_BYTES:
-            raise UpdateError(f"The download was refused: it is over {megabytes(MAX_ZIP_BYTES)}.")
-        with zipfile.ZipFile(zip_path) as archive:
-            return _scan(archive, zip_path, version)[0]
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return _scan(archive, zip_path, version, hashlib.sha256(data).hexdigest())[0]
     except _ZIP_TROUBLE as exc:
         raise UpdateError(
             f"The download was refused: it is not a readable zip file ({type(exc).__name__})."
         ) from exc
+
+
+def plan(zip_path: str | Path, root: str | Path, version: str) -> Plan:
+    """Decide from a zip's names what an update would replace. Nothing is unpacked.
+
+    ``version`` is the version ``check`` announced: the zip's own ``version.json`` must say
+    the same, and it must be newer than this folder's. Raises ``UpdateError``, naming the
+    reason, if any name in the zip is unsafe or the zip is not what was announced. The
+    plan carries the SHA-256 of the bytes that were checked.
+    """
+
+    zip_path = Path(zip_path)
+    _newer_or_refused(root, version)
+    try:
+        data = _read_zip(zip_path)
+    except _ZIP_TROUBLE as exc:
+        raise UpdateError(
+            f"The download was refused: it is not a readable zip file ({type(exc).__name__})."
+        ) from exc
+    return _plan_of(data, zip_path, root, version)
 
 
 # --------------------------------------------------------------------------------------
@@ -887,17 +925,30 @@ def _refuse_a_source_folder(root: Path) -> None:
         )
 
 
+# The update locks this process holds, by folder and thread (``_only_one``).
+_HELD_HERE: set[tuple[Path, int]] = set()
+
+
 @contextlib.contextmanager
 def _only_one(root: Path) -> Iterator[None]:
-    """Hold the folder's update lock, so two updates never move files at once."""
+    """Hold the folder's update lock, so two updates never download, check or move files at
+    once (the starter's and UPDATE's, say). Asked again inside an update that already holds
+    it (``install`` holds it, then ``apply`` asks), it is simply still held."""
 
-    handle = (_update_folder(root) / LOCK_NAME).open("a+b")
+    folder = _update_folder(root)
+    key = (folder.resolve(), threading.get_ident())
+    if key in _HELD_HERE:
+        yield
+        return
+    handle = (folder / LOCK_NAME).open("a+b")
     try:
         if not try_lock(handle):
             raise UpdateError("Another update is already at work in this folder.")
+        _HELD_HERE.add(key)
         try:
             yield
         finally:
+            _HELD_HERE.discard(key)
             unlock(handle)
     finally:
         handle.close()
@@ -920,11 +971,36 @@ def _move(source: Path, target: Path) -> None:
     retry_while_busy(lambda: os.rename(source, target), timeout_s=MOVE_TIMEOUT_S)
 
 
+def _linked_parent(root: Path, unit: str) -> Path | None:
+    """The first folder between ``root`` and ``unit`` (``tracks`` for ``tracks/simple``)
+    that is a link or a junction to another place; None when there is none."""
+
+    place = root
+    for part in unit.split("/")[:-1]:
+        place = place / part
+        if os.path.lexists(place) and _is_link(place):
+            return place
+    return None
+
+
 def _exchange(root: Path, units: Sequence[str], incoming: Path, outgoing: Path) -> None:
     """For every unit: move what the folder has to ``outgoing`` and what ``incoming`` has
     into the folder. If any move fails, every move already made is undone, in reverse, and
-    ``UpdateError`` says so."""
+    ``UpdateError`` says so.
 
+    Nothing is moved at all when a folder on the way to a unit is a link to another place
+    (``tracks/`` made a link to a collection of tracks, say): the unit would be taken from
+    that other place, put in a backup, and later deleted with it."""
+
+    for unit in units:
+        linked = _linked_parent(root, unit)
+        if linked is not None:
+            shown = linked.relative_to(root).as_posix()
+            raise UpdateError(
+                f"'{unit}' was not replaced: {shown}/ in this folder is a link to another "
+                f"place, and the updater moves nothing through a link. Make {shown}/ an "
+                "ordinary folder and try again. Nothing was changed."
+            )
     done: list[tuple[Path, Path]] = []
     unit = ""
     try:
@@ -1100,11 +1176,13 @@ def _tidy(root: Path, *, keep: Sequence[Path] = ()) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def apply(steps: Plan, root: str | Path) -> Applied:
+def apply(steps: Plan, root: str | Path, *, data: bytes | None = None) -> Applied:
     """Put a planned update in place; on any failure the folder is left as it was.
 
-    The zip is unpacked into ``.update/staging-<version>/`` first, by this code and under
-    the checked names only. Then each folder and file being replaced is moved into
+    The zip is read once into memory (``data``, when the caller has read it already) and
+    must be the very bytes that were planned (``steps.sha256``). It is unpacked from there
+    into ``.update/staging-<version>/`` first, by this code and under the checked names
+    only. Then each folder and file being replaced is moved into
     ``.update/backup-<old version>-<time>/files/`` and its replacement moved in. A folder
     is replaced whole: a file only the old version had is gone from the folder afterwards
     (it is in the backup), except the person's own recipes in configs/, which are carried
@@ -1122,10 +1200,15 @@ def apply(steps: Plan, root: str | Path) -> Applied:
         swapped = holds_files = False
         try:
             try:
-                # The names are checked again on the very file that is unpacked, so what
-                # is written is what was checked, whatever happened to the file meanwhile.
-                with zipfile.ZipFile(steps.zip_path) as archive:
-                    again, planned = _scan(archive, steps.zip_path, steps.version)
+                # The bytes in memory are the ones whose fingerprint was checked, and their
+                # names are checked again: what is written is what was checked, whatever
+                # happens to the file on the disk meanwhile.
+                if data is None:
+                    data = _read_zip(steps.zip_path)
+                if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), steps.sha256):
+                    raise UpdateError("The download changed after it was checked.")
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    again, planned = _scan(archive, steps.zip_path, steps.version, steps.sha256)
                     if again != steps or not is_newer(steps.version, old_version):
                         raise UpdateError("The download changed after it was checked.")
                     needed = 2 * sum(size for _path, size in steps.files) + 50_000_000
@@ -1188,23 +1271,35 @@ def install(
     """Download, check and put in place the version ``check`` offered.
 
     ``say`` is told each step in a plain sentence. Any failure raises ``UpdateError`` with
-    its reason, and leaves the folder's trainer as it was.
+    its reason, and leaves the folder's trainer as it was. The folder's update lock is held
+    from before the download to the end of the clean-up: a second update at the same time
+    says another one is at work, and touches nothing.
     """
 
     root = Path(root)
     try:
         _refuse_a_source_folder(root)
         _refuse_if_busy(root)
-        say(f"Downloading version {update.version} ({megabytes(update.size_bytes)}) ...")
-        zip_path = fetch(update, root, opener=opener)
-        try:
-            say("Checking the download ...")
-            steps = plan(zip_path, root, update.version)
-            say("Putting the new version in place ...")
-            return apply(steps, root)
-        finally:
-            with contextlib.suppress(OSError):
-                zip_path.unlink(missing_ok=True)
+        with _only_one(root):
+            say(f"Downloading version {update.version} ({megabytes(update.size_bytes)}) ...")
+            zip_path = fetch(update, root, opener=opener)
+            try:
+                say("Checking the download ...")
+                # Read once into memory; from here on the file on the disk is not read
+                # again. These bytes must still be the ones whose size, SHA-256 and
+                # signature ``fetch`` checked, and they are planned and unpacked as they are.
+                try:
+                    data = _read_zip(zip_path)
+                except OSError as exc:
+                    raise UpdateError(f"The download could not be read ({exc}).") from exc
+                if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), update.sha256):
+                    raise UpdateError("The download changed after it was checked.")
+                steps = _plan_of(data, zip_path, root, update.version)
+                say("Putting the new version in place ...")
+                return apply(steps, root, data=data)
+            finally:
+                with contextlib.suppress(OSError):
+                    zip_path.unlink(missing_ok=True)
     except UpdateError:
         raise
     except Exception as exc:

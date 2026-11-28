@@ -18,7 +18,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from tmrl_speedrun.forever_training import NONFINISH_SCORE_MS, RUN_FILE, STATUS_FILE
+from tmrl_speedrun.forever_training import (
+    NONFINISH_SCORE_MS,
+    RUN_FILE,
+    STATUS_FILE,
+    run_nonfinish_score_ms,
+)
 from tmrl_speedrun.tracks import Track, read_run_track
 
 # --------------------------------------------------------------------------------------
@@ -164,18 +169,26 @@ class RunRecord:
     training_laps: int
     updated: datetime | None
     tuned_s: float | None = None  # the champion's usual lap after the lap-time fine-tune
+    # The map it drives, by the game's own id: its backend's, if its run.json records one,
+    # else its track's (from its own tree's track record); "" when neither is known.
+    map_uid: str = ""
+    # What a test lap that does not finish scores in this run (its status.json's word; 120 s
+    # for a run that wrote none): a time at or above it is no lap time.
+    nonfinish_ms: int = NONFINISH_SCORE_MS
 
     @property
     def label(self) -> str:
         return self.run if not self.tree else f"{self.run}  (test, {self.tree})"
 
 
-def _lap_seconds(value: Any) -> float | None:
-    """A time in milliseconds as seconds; ``None`` for anything that is not a lap time."""
+def _lap_seconds(value: Any, below_ms: float = NONFINISH_SCORE_MS) -> float | None:
+    """A time in milliseconds as seconds; ``None`` for anything that is not a lap time: a
+    test average at or above the run's non-finish score ``below_ms`` holds a lap that did
+    not finish, and a finished lap is always shorter than it."""
 
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or not 0 < value < NONFINISH_SCORE_MS:
+    if not math.isfinite(value) or not 0 < value < below_ms:
         return None
     return float(value) / 1000
 
@@ -195,15 +208,20 @@ def _parse_time(value: Any) -> datetime | None:
         return None
 
 
-def read_tuned_s(project_root: Path, run: str) -> float | None:
-    """The usual lap of a run's champion after its finished automatic fine-tune."""
+def read_tuned_s(
+    project_root: Path, run: str, below_ms: float = NONFINISH_SCORE_MS
+) -> float | None:
+    """The usual lap of a run's champion after its finished automatic fine-tune
+    (``below_ms``: the run's non-finish score)."""
 
     folder = project_root / POLISH_FOLDER / run
     pointer = _read_json(folder / "latest.json").get("folder")
     if not isinstance(pointer, str):
         return None
     state = _read_json(folder / pointer / "status.json")
-    return _lap_seconds(state.get("current_ms")) if state.get("state") == "done" else None
+    if state.get("state") != "done":
+        return None
+    return _lap_seconds(state.get("current_ms"), below_ms)
 
 
 def read_run_record(root: Path, tree: str = "") -> RunRecord | None:
@@ -219,7 +237,11 @@ def read_run_record(root: Path, tree: str = "") -> RunRecord | None:
         track_id = read_run_track(root / RUN_FILE) or ""
     except Exception:  # an unreadable record must not hide the other runs
         track_id = ""
+    map_uid = backend.get("map_uid") if isinstance(backend, dict) else None
+    if not isinstance(map_uid, str) or not map_uid:
+        map_uid = _track_map_uid(root, track_id)
     laps = counters.get("training_episodes")
+    nonfinish = run_nonfinish_score_ms(status)  # 120 s for a run from before it was written
     return RunRecord(
         run=root.name,
         tree=tree,
@@ -227,11 +249,24 @@ def read_run_record(root: Path, tree: str = "") -> RunRecord | None:
         # The file's own name, whichever system wrote the path (a run folder may have
         # been recorded on Windows and be read on Linux, or the other way round).
         map_file=re.split(r"[\\/]", map_path)[-1].lower() if isinstance(map_path, str) else "",
-        champion_s=_lap_seconds(status.get("champion_mean_ms")),
-        best_lap_s=_lap_seconds(counters.get("best_training_finish_ms")),
+        champion_s=_lap_seconds(status.get("champion_mean_ms"), nonfinish),
+        best_lap_s=_lap_seconds(counters.get("best_training_finish_ms"), nonfinish),
         training_laps=laps if isinstance(laps, int) and not isinstance(laps, bool) else 0,
         updated=_parse_time(status.get("updated_at_utc")),
+        map_uid=map_uid,
+        nonfinish_ms=nonfinish,
     )
+
+
+def _track_map_uid(run_root: Path, track_id: str) -> str:
+    """The map id of a run's track, from the track record of the run's own tree
+    (``<tree>/tracks/<id>/track.json``, for ``<tree>/runs/forever/<run>``); "" when it
+    cannot be read."""
+
+    if not track_id or len(run_root.parents) < 3:
+        return ""
+    uid = _read_json(run_root.parents[2] / "tracks" / track_id / "track.json").get("map_uid")
+    return uid if isinstance(uid, str) else ""
 
 
 def run_folders(runs_root: Path) -> list[Path]:
@@ -271,7 +306,7 @@ def scan_runs(project_root: Path) -> list[RunRecord]:
             if record is None:
                 continue
             if not tree:
-                tuned = read_tuned_s(project_root, record.run)
+                tuned = read_tuned_s(project_root, record.run, record.nonfinish_ms)
                 if tuned is not None:
                     record = RunRecord(**{**_fields(record), "tuned_s": tuned})
             records.append(record)
@@ -313,7 +348,7 @@ def lap_files(project_root: Path, record: RunRecord) -> list[LapFile]:
 
     found: list[LapFile] = []
     root = run_folder(project_root, record)
-    seconds = _lap_seconds(_read_json(root / BEST_LAP_RECORD).get("finish_ms"))
+    seconds = _lap_seconds(_read_json(root / BEST_LAP_RECORD).get("finish_ms"), record.nonfinish_ms)
     if seconds is not None and (root / BEST_LAP_INPUTS).is_file():
         found.append(LapFile(root / BEST_LAP_INPUTS, seconds, record.run, "fastest training lap"))
     if not record.tree:
@@ -352,23 +387,39 @@ def map_records(
     """One record per map that has a track, by name. Several tracks can share a map (another
     reward line for it, a copy with a kill block): their runs count for the one map.
 
-    A run belongs to the map whose file it drives; a run that records no map file (the
-    live game) belongs to the map of its track. With ``project_root`` each record also
-    names the fastest lap on the map whose inputs are kept (``fastest_inputs``).
+    A run belongs to the map it drives, by the map's id (``RunRecord.map_uid``). One whose
+    map id is not known goes by its map file's name, but only where one map's tracks have a
+    file of that name: two maps can each have a "Track.Map.Gbx", and neither must take the
+    other's runs, times and laps (nor hand out the other's lap to copy). A run that records
+    neither (the live game) belongs to the map of its track. With ``project_root`` each
+    record also names the fastest lap on the map whose inputs are kept (``fastest_inputs``).
     """
 
     by_map: dict[str, list[Track]] = {}
+    uids_by_file: dict[str, set[str]] = {}
     for track in tracks:
         by_map.setdefault(track.map_uid, []).append(track)
+        name = re.split(r"[\\/]", str(track.map_path))[-1].lower()  # as a run's (read_run_record)
+        uids_by_file.setdefault(name, set()).add(track.map_uid)
+
+    def map_of(run: RunRecord) -> str | None:
+        if run.map_uid:
+            return run.map_uid
+        uids = uids_by_file.get(run.map_file, set())
+        return next(iter(uids)) if len(uids) == 1 else None
+
     records = []
-    for group in by_map.values():
+    for uid, group in by_map.items():
         group.sort(key=lambda track: (len(track.id), track.id))
         ids = tuple(track.id for track in group)
-        files = {Path(track.map_path).name.lower() for track in group}
         own = [
             run
             for run in runs
-            if (run.map_file in files if run.map_file else (not run.tree and run.track_id in ids))
+            if (
+                map_of(run) == uid
+                if run.map_uid or run.map_file
+                else (not run.tree and run.track_id in ids)
+            )
         ]
         laps = [lap for run in own for lap in lap_files(project_root, run)] if project_root else []
         records.append(

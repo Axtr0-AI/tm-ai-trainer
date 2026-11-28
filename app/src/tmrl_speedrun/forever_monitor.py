@@ -14,7 +14,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from tmrl_speedrun.forever_training import EVENTS_FILE, NONFINISH_SCORE_MS, STATUS_FILE
+from tmrl_speedrun.forever_training import (
+    EVENTS_FILE,
+    NONFINISH_SCORE_MS,
+    STATUS_FILE,
+    run_nonfinish_score_ms,
+)
 
 PB_MS = 49_314  # the user's human personal best on TMRL-TRAIN
 DECISION_PERIOD_S = 0.05  # every forever config decides 20 times per second of race time
@@ -42,17 +47,18 @@ class TestBlock:
     candidate_ms: tuple[int | None, ...]
     champion_ms: tuple[int | None, ...]
     at_s: float | None = None  # when the test ended, in seconds since 1970
-
-    # A test lap that does not reach the finish is scored as NONFINISH_SCORE_MS, so an
+    # A test lap that does not reach the finish is scored as its run's non-finish score
+    # (120 s, or a longer race limit: ``forever_training.nonfinish_score_ms``), so an
     # average with such a lap in it is a ranking number, not a lap time.
+    nonfinish_ms: int = NONFINISH_SCORE_MS
 
     @property
     def candidate_finished(self) -> bool:
-        return _all_finished(self.candidate_ms, self.candidate_mean_ms)
+        return _all_finished(self.candidate_ms, self.candidate_mean_ms, self.nonfinish_ms)
 
     @property
     def champion_finished(self) -> bool:
-        return _all_finished(self.champion_ms, self.champion_mean_ms)
+        return _all_finished(self.champion_ms, self.champion_mean_ms, self.nonfinish_ms)
 
     @property
     def standing_laps(self) -> tuple[int | None, ...]:
@@ -70,8 +76,10 @@ class TestBlock:
         return self.champion_mean_ms / 1000 if self.champion_finished else None
 
 
-def _all_finished(laps: tuple[int | None, ...], mean_ms: float) -> bool:
-    return all(lap is not None for lap in laps) and mean_ms < NONFINISH_SCORE_MS
+def _all_finished(
+    laps: tuple[int | None, ...], mean_ms: float, nonfinish_ms: int = NONFINISH_SCORE_MS
+) -> bool:
+    return all(lap is not None for lap in laps) and mean_ms < nonfinish_ms
 
 
 def _finite(value: Any) -> float | None:
@@ -220,6 +228,10 @@ class RunMonitor:
                         _optional_int(value) for value in event.get("champion_ms") or ()
                     ),
                     at_s=_epoch(event.get("at_utc")),
+                    # The test's own word where it has one, else the run's status.
+                    nonfinish_ms=run_nonfinish_score_ms(
+                        event if "nonfinish_score_ms" in event else self.status
+                    ),
                 )
             )
             return True

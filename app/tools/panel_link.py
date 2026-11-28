@@ -38,12 +38,14 @@ SRC_ROOT = PROJECT_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from tmrl_speedrun.forever_league import EXIT_INTERRUPTED  # noqa: E402
 from tmrl_speedrun.forever_training import NONFINISH_SCORE_MS  # noqa: E402
 from tmrl_speedrun.kill_blocks import block_corners, read_line_points  # noqa: E402
 from tmrl_speedrun.panel_lap import read_lap  # noqa: E402
 from tmrl_speedrun.panel_link import (  # noqa: E402
     NEW_RUNS_PER_HOUR,
     STATUS_EVERY_S,
+    UNLINKED_HERE,
     Command,
     EventWatch,
     History,
@@ -56,6 +58,7 @@ from tmrl_speedrun.panel_link import (  # noqa: E402
     event_message,
     lap_message,
     maps_message,
+    nonfinish_score_ms,
     pair,
     read_history,
     result_message,
@@ -116,10 +119,13 @@ def stamp(path: Path) -> tuple[int, int] | None:
     return found.st_mtime_ns, found.st_size
 
 
-def lap_seconds(value_ms: Any) -> float | None:
+def lap_seconds(value_ms: Any, nonfinish_ms: float = NONFINISH_SCORE_MS) -> float | None:
+    """A lap time in seconds; None for no time or a score of a lap not finished (the run's
+    own ``nonfinish_ms``: a long map's finished laps take more than two minutes)."""
+
     if isinstance(value_ms, bool) or not isinstance(value_ms, (int, float)):
         return None
-    return value_ms / 1000 if 0 < value_ms < NONFINISH_SCORE_MS else None
+    return value_ms / 1000 if 0 < value_ms < nonfinish_ms else None
 
 
 def duration(seconds: Any) -> str:
@@ -200,6 +206,9 @@ class PanelSource:
         self.child_kind: str | None = None
         self.child_run = ""
         self.child_failed = False
+        # It stopped early, to be carried on (train_forever.py's EXIT_INTERRUPTED: too little
+        # disk space, or a frozen learner it ended): not an error.
+        self.child_interrupted = False
         self.watch = EventWatch()
         self._sent: dict[str, str] = {}  # type -> the last message sent, as text
         self._due = {"status": 0.0, "heavy": 0.0, "tests": 0.0, "maps": 0.0}
@@ -233,7 +242,8 @@ class PanelSource:
             code = self.child.poll()
             if code is None:
                 return (True, self.child_kind, self.child_run), []
-            self.child_failed = code != 0
+            self.child_interrupted = self.child_kind == "train" and code == EXIT_INTERRUPTED
+            self.child_failed = code != 0 and not self.child_interrupted
             self.child = None
         chosen = self.settings().run_name
         found = self.panel.find_trainer_processes()
@@ -287,12 +297,15 @@ class PanelSource:
             state = ("Busy", f"another copy is {doing}", "warning")
         elif error:
             state = ("Error", "see the log on the PC", "error")
+        elif not running and self.child_interrupted:
+            state = ("Stopped", "start it again to carry on", "warning")
         elif tuning.get("state") == "done":
             state = ("Stopped", "fine-tuning finished", "idle")
         else:
             state = ("Stopped", "ready", "idle")
 
-        champion = lap_seconds(status.get("champion_mean_ms"))
+        nonfinish = nonfinish_score_ms(status)
+        champion = lap_seconds(status.get("champion_mean_ms"), nonfinish)
         best = float(settings.pb_seconds)
         changed = self._champion_changed(root)
         since = None if changed is None else max(0.0, now_s - changed)
@@ -346,8 +359,8 @@ class PanelSource:
             return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
         rate = status.get("training_finish_rate")
-        recent = lap_seconds(status.get("recent_training_mean_ms"))
-        best_lap = lap_seconds(counters.get("best_training_finish_ms"))
+        recent = lap_seconds(status.get("recent_training_mean_ms"), nonfinish)
+        best_lap = lap_seconds(counters.get("best_training_finish_ms"), nonfinish)
         replay = int(status.get("replay_rows") or 0)
         speed = league.get("combined_speed") if live else None
         tiles = (
@@ -397,12 +410,14 @@ class PanelSource:
     def history(self, root: Path) -> History:
         """The run's laps and champions for its charts, read again only when its log grew."""
 
-        key = (str(root), stamp(root / "events.jsonl"))
+        # A champion's time counts below the run's own score for a lap not finished.
+        nonfinish = nonfinish_score_ms(read_json(root / self.panel.STATUS_FILE))
+        key = (str(root), nonfinish, stamp(root / "events.jsonl"))
         now = time.monotonic()
-        stale = self._history is None or self._history[0][0] != key[0]
+        stale = self._history is None or self._history[0][:2] != key[:2]
         # While training the log grows all the time: once a minute is often enough.
         if stale or (self._history[0] != key and now - self._history_read >= HISTORY_EVERY_S):
-            self._history = (key, read_history(root / "events.jsonl"))
+            self._history = (key, read_history(root / "events.jsonl", nonfinish_ms=nonfinish))
             self._history_read = now
         return self._history[1]
 
@@ -639,6 +654,7 @@ class PanelSource:
         except OSError as exc:
             return False, f"Could not start: {exc}"
         self.child_kind, self.child_run, self.child_failed = kind, run, False
+        self.child_interrupted = False
         return True, f"Started {what} of '{run}'."
 
     def start_training(self) -> tuple[bool, str]:
@@ -786,11 +802,17 @@ def main(argv: list[str] | None = None) -> int:
         start = "PANEL_LINK.cmd" if os.name == "nt" else "bash panel_link.sh"
         print(f"Tell me the website once:  {start} --site https://your-panel-address")
         return 2
+    token: str | None = None
     try:
         store = TokenStore(origin)
         if args.unlink:
             store.delete()
-            print("This PC's link token is forgotten. Unlink the PC on the website too.")
+            window = "PANEL_LINK" if os.name == "nt" else "panel_link.sh"
+            print(
+                f"This PC's link token is forgotten. Close any {window} window that is still "
+                "open (a helper that is running stops by itself within a minute or so), and "
+                "unlink the PC on the website too."
+            )
             return 0
         print(f"AI Training Panel helper  ·  {origin}" + ("  ·  DRY RUN" if args.dry_run else ""))
         token = store.read()
@@ -802,12 +824,21 @@ def main(argv: list[str] | None = None) -> int:
         LINK_FILE.write_text(json.dumps({"site": origin}, indent=2), encoding="utf-8")
         source = PanelSource(load_panel(), dry_run=args.dry_run)
         until = None if args.minutes is None else time.monotonic() + args.minutes * 60
-        Link(origin, token, source).run(until)
+        # With the store, the helper stops once this PC no longer keeps its token.
+        Link(origin, token, source, store=store).run(until)
     except KeyboardInterrupt:
         print("Helper closed. The website will show this PC as offline.")
     except LinkError as error:
+        if str(error) == UNLINKED_HERE:
+            print(
+                "This PC's link token was forgotten here (or the PC was linked again), so "
+                "this helper has stopped. Start the helper again to link it anew."
+            )
+            return 1
         if str(error) == "unlinked":
-            store.delete()
+            # Forgotten only while it is still this helper's own: a new link is kept.
+            if token is None or store.read() == token:
+                store.delete()
             print("This PC was unlinked on the website. Start the helper again to link it anew.")
             return 1
         print(str(error), file=sys.stderr)

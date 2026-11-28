@@ -96,9 +96,12 @@ def _race(environment: Any) -> list[Any]:
             return steps
 
 
-def _straight_trail(folder: Path, length_m: float, gate_at: float | None = None) -> None:
+def _straight_trail(
+    folder: Path, length_m: float, gate_at: float | None = None, race_s: float | None = None
+) -> None:
     """Make a straight trail ahead of the start the league's trail, as a race would; with
-    ``gate_at``, one that took a checkpoint there."""
+    ``gate_at``, one that took a checkpoint there; with ``race_s``, one whose race took that
+    long to its end."""
 
     marks = np.arange(0.0, length_m + 1e-9, 4.0)
     points = np.column_stack(
@@ -112,12 +115,12 @@ def _straight_trail(folder: Path, length_m: float, gate_at: float | None = None)
     key = trail.TrailKey(False, taken, 10.0 + length_m, None)
     state = trail.adopt(
         folder,
-        trail.Candidate(key, points, labels),
+        trail.Candidate(key, points, labels, race_s),
         map_uid=TMRL_TRAIN_UID,
         map_sha256=SHA,
         by="earlier-car",
     )
-    assert state is not None
+    assert state is not None and state.race_s == race_s
 
 
 # --------------------------------------------------------------------------------------
@@ -129,9 +132,11 @@ def test_a_new_no_lap_track_allows_long_races_and_an_old_one_keeps_its_limit(
     tmp_path: Path,
 ) -> None:
     track = _explore_track(tmp_path)
-    assert track.episode_timeout_s == trail.EXPLORE_TIMEOUT_S == 120.0
-    assert tracks.read_track(tmp_path / "tracks", track.id).episode_timeout_s == 120.0
-    assert tracks.apply_track(load_config(GYM_CONFIG), track).episode.timeout_s == 120.0
+    # The gym's limit is far above any race on a short map: the cars end their races
+    # themselves, at 120 s there (``trail.race_limit_s``), later as the trail grows.
+    assert track.episode_timeout_s == trail.EXPLORE_CAP_S == 600.0
+    assert tracks.read_track(tmp_path / "tracks", track.id).episode_timeout_s == 600.0
+    assert tracks.apply_track(load_config(GYM_CONFIG), track).episode.timeout_s == 600.0
     # A no-lap track made by an earlier download keeps the 60 s it was made with: the
     # limit is part of its runs' configs, and a run whose config changed will not resume.
     record = json.loads((tmp_path / "tracks" / track.id / tracks.TRACK_FILE).read_text("utf-8"))
@@ -152,12 +157,18 @@ def test_a_finished_lap_within_the_no_lap_limit_always_beats_an_unfinished_one()
     # champion (and may roll back to a driver that cannot finish).
     forever_training = pytest.importorskip("tmrl_speedrun.forever_training")
     assert trail.EXPLORE_TIMEOUT_S >= 2 * 60.0  # at least twice the old limit
-    # The slowest lap a race can finish, as the trainer scores it, against no finish.
-    slowest = forever_training.LapResult(
-        "candidate", "finish", 1, round(trail.EXPLORE_TIMEOUT_S * 1000) - 1
-    )
-    unfinished = forever_training.LapResult("champion", "episode_timeout", 1, None)
-    assert slowest.score_ms < unfinished.score_ms
+    # The slowest lap a race can finish, as the trainer scores it, against no finish, under
+    # each limit a no-lap track has had: a run scores a lap that does not finish as its
+    # race limit, at least 120 s.
+    for limit_s in (60.0, trail.EXPLORE_TIMEOUT_S, trail.EXPLORE_CAP_S):
+        score = forever_training.nonfinish_score_ms(limit_s)
+        slowest = forever_training.LapResult(
+            "candidate", "finish", 1, round(limit_s * 1000) - 1, score
+        )
+        unfinished = forever_training.LapResult("champion", "episode_timeout", 1, None, score)
+        assert slowest.score_ms < unfinished.score_ms, limit_s
+    # The cars' own limit never goes past the gym's (that one then ends the race).
+    assert trail.race_limit_s(10_000.0, 30.0, trail.EXPLORE_CAP_S) is None
 
 
 def test_a_lap_on_a_long_trail_is_no_longer_cut_off_at_a_minute(tmp_path: Path) -> None:
@@ -181,6 +192,72 @@ def test_a_lap_on_a_long_trail_is_no_longer_cut_off_at_a_minute(tmp_path: Path) 
     assert cut[-1].truncated and cut[-1].reason == "episode_timeout"
     assert not cut[-1].info.get("frontier_time_up")
     assert cut[-1].frame.position[2] < 2_500.0
+
+
+def test_a_no_lap_race_limit_is_120_s_on_a_short_map_and_grows_with_the_trail() -> None:
+    cap = trail.EXPLORE_CAP_S
+    # A track made before keeps the gym's own limit (60 or 120 s): the cars set none.
+    assert trail.race_limit_s(20.0, 6.0, 120.0) is None
+    assert trail.race_limit_s(500.0, 6.0, 60.0) is None
+    # A short map's line: 120 s, as before.
+    assert trail.race_limit_s(0.0, 6.0, cap) == trail.EXPLORE_TIMEOUT_S
+    assert trail.race_limit_s(40.0, 6.0, cap) == trail.EXPLORE_TIMEOUT_S
+    # A long one: one and a half times the line, the time past its end, and 30 s more.
+    assert trail.race_limit_s(200.0, 6.0, cap) == pytest.approx(336.0)
+    assert trail.race_limit_s(400.0, 6.0, cap) is None  # past the gym's: that one ends it
+    # How long the trail took: as recorded, else its length at 10 m/s (the stub: 2.4 s).
+    timed = trail.TrailState(1, trail.TrailKey(), 900.0, "car", "", race_s=40.0)
+    assert trail.trail_seconds(timed, 900.0) == 40.0
+    assert trail.trail_seconds(dataclasses.replace(timed, race_s=None), 900.0) == 90.0
+    assert trail.trail_seconds(None, trail.SEED_LENGTH_M) == pytest.approx(2.4)
+    # The time is kept in trail.json, and a record without one (or with an odd one) has none.
+    assert trail.TrailState.from_json(timed.to_json()) == timed
+    for odd in (None, -1.0, True, "40", float("nan")):
+        record = timed.to_json() | {"race_s": odd}
+        assert trail.TrailState.from_json(record).race_s is None, odd
+    assert "race_s" not in dataclasses.replace(timed, race_s=None).to_json()
+
+
+def test_a_race_that_becomes_the_trail_records_how_long_it_took(tmp_path: Path) -> None:
+    track = _explore_track(tmp_path)
+    folder = tmp_path / "tracks" / track.id
+    car = _car(_on_track(tmp_path, track), tmp_path, StraightGym(), log=lambda _text: None)
+    steps = _race(car)  # from the stub, on until its time past the end is up
+    state = trail.read_state(folder)
+    assert state is not None and state.version == 1 and state.race_s is not None
+    # Its line ends a moment before the car last went well: before the race's own end.
+    assert 0.0 < state.race_s < steps[-1].frame.race_time_ms / 1000
+    assert state.race_s == pytest.approx(state.length_m / 40.0, abs=0.5)
+
+
+def test_a_no_lap_league_on_a_long_map_races_on_to_its_finish(tmp_path: Path) -> None:
+    track = _explore_track(tmp_path)
+    folder = tmp_path / "tracks" / track.id
+    said: list[str] = []
+    # A trail of 7.1 km whose race took 180 s, and a finish at 7 km: at 40 m/s a lap of
+    # 175 s, which a race of at most 120 s could never reach.
+    _straight_trail(folder, 7_100.0, race_s=180.0)
+    gym = StraightGym(checkpoint_at=1e9, finish_at=7_000.0)
+    car = _car(_on_track(tmp_path, track), tmp_path, gym, log=said.append)
+    steps = _race(car)
+    assert steps[-1].terminated and steps[-1].reason == "finish"
+    assert steps[-1].frame.race_time_ms == pytest.approx(175_000, abs=100)
+    frontier_s = car.frontier_limit_steps * car.period_s
+    assert car.race_limit_ms == round((1.5 * 180.0 + frontier_s + 30.0) * 1000)
+    assert any("Races on this line last up to about" in line for line in said)
+    # The same trail recorded as taking 40 s: the race is ended at 120 s, as on a short
+    # map, by the car itself (the gym's own limit is 600 s).
+    other = _explore_track(tmp_path, "x-quick")
+    _straight_trail(tmp_path / "tracks" / other.id, 7_100.0, race_s=40.0)
+    quick = _car(
+        _on_track(tmp_path, other), tmp_path, StraightGym(checkpoint_at=1e9, finish_at=7_000.0),
+        name="car-2", log=lambda _text: None,
+    )  # fmt: skip
+    cut = _race(quick)
+    assert quick.race_limit_ms == 120_000
+    assert cut[-1].truncated and cut[-1].reason == "episode_timeout"
+    assert cut[-1].info["race_time_up"] and cut[-1].info["needs_reset"]
+    assert cut[-1].frame.race_time_ms == pytest.approx(120_000, abs=100)
 
 
 # --------------------------------------------------------------------------------------

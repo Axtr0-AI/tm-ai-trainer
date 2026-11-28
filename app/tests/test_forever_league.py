@@ -4,6 +4,7 @@ import dataclasses
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import threading
 from pathlib import Path
@@ -26,6 +27,7 @@ from tmrl_speedrun.forever_training import (
 )
 from tmrl_speedrun.tickgym_environment import (
     BEST_LAP_INPUTS_FILE,
+    BEST_LAP_PATH_FILE,
     BEST_LAP_RECORD_FILE,
     TickGymSettings,
     read_run_backend,
@@ -324,6 +326,7 @@ def test_aggregator_applies_session_limits_and_keeps_the_fastest_lap(tmp_path: P
     for name, time_ms in (("lg-m01", 53_400), ("lg-m02", 53_100)):
         (tmp_path / name).mkdir(exist_ok=True)
         (tmp_path / name / BEST_LAP_INPUTS_FILE).write_text(f"inputs of {name}", encoding="utf-8")
+        (tmp_path / name / BEST_LAP_PATH_FILE).write_text(f"path of {name}", encoding="utf-8")
         (tmp_path / name / BEST_LAP_RECORD_FILE).write_text(
             json.dumps({"finish_ms": time_ms}), encoding="utf-8"
         )
@@ -345,6 +348,72 @@ def test_aggregator_applies_session_limits_and_keeps_the_fastest_lap(tmp_path: P
     assert aggregator.limit_reached(limits_file) is None
     aggregator.best_time_ms = 52_999.0
     assert "champion reached 52.999s" in (aggregator.limit_reached(limits_file) or "")
+
+
+def test_a_cars_fastest_lap_is_copied_only_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aggregator = _aggregator(tmp_path, [0.0], [])
+    car, root = tmp_path / "lg-m01", tmp_path / "lg"
+    car.mkdir()
+
+    def write_lap(time_ms: int, *, path: bool = True, moved_s: float = 0.0) -> None:
+        # As a car writes its lap: inputs, path, and its record last.
+        files = [(BEST_LAP_INPUTS_FILE, f"inputs {time_ms}")]
+        files += [(BEST_LAP_PATH_FILE, f"path {time_ms}")] if path else []
+        files += [(BEST_LAP_RECORD_FILE, json.dumps({"finish_ms": time_ms}))]
+        for name, text in files:
+            (car / name).write_text(text, encoding="utf-8")
+            if moved_s:
+                when = (car / name).stat().st_mtime + moved_s
+                os.utime(car / name, (when, when))
+
+    def kept() -> int | None:
+        try:
+            return json.loads((root / BEST_LAP_RECORD_FILE).read_text("utf-8"))["finish_ms"]
+        except OSError:
+            return None
+
+    def leftovers() -> list[str]:
+        return [path.name for path in root.iterdir() if path.name.endswith(".tmp")]
+
+    # No path (the car is still writing it): nothing is copied, and the best is not moved.
+    write_lap(53_400, path=False)
+    aggregator._keep_best_lap()
+    assert kept() is None and not (root / BEST_LAP_INPUTS_FILE).exists()
+    # A path of another lap, a minute older than the record: not this lap's.
+    (car / BEST_LAP_PATH_FILE).write_text("path of another lap", encoding="utf-8")
+    earlier = (car / BEST_LAP_RECORD_FILE).stat().st_mtime - 60
+    os.utime(car / BEST_LAP_PATH_FILE, (earlier, earlier))
+    aggregator._keep_best_lap()
+    assert kept() is None
+    # A new lap's inputs and path whose record is not written yet: the record is the
+    # older lap's, so nothing is copied either.
+    write_lap(53_300)
+    os.utime(car / BEST_LAP_RECORD_FILE, (earlier, earlier))
+    aggregator._keep_best_lap()
+    assert kept() is None
+    # The three written together: copied, and no file of the copying is left.
+    write_lap(53_300)
+    aggregator._keep_best_lap()
+    assert kept() == 53_300 and (root / BEST_LAP_PATH_FILE).read_text("utf-8") == "path 53300"
+    assert (root / BEST_LAP_INPUTS_FILE).read_text("utf-8") == "inputs 53300"
+    assert leftovers() == []
+    # A lap the car writes while the league copies the one before: left for the next look.
+    write_lap(53_100)
+    real_copy = shutil.copyfile
+
+    def car_writes_meanwhile(source: Any, target: Any) -> None:
+        real_copy(source, target)
+        write_lap(53_000, moved_s=2.0)
+
+    monkeypatch.setattr(league.shutil, "copyfile", car_writes_meanwhile)
+    aggregator._keep_best_lap()
+    assert kept() == 53_300 and leftovers() == []
+    assert (root / BEST_LAP_PATH_FILE).read_text("utf-8") == "path 53300"
+    monkeypatch.undo()
+    aggregator._keep_best_lap()
+    assert kept() == 53_000 and (root / BEST_LAP_PATH_FILE).read_text("utf-8") == "path 53000"
 
 
 def test_a_league_stalls_after_enough_minutes_without_a_faster_champion(tmp_path: Path) -> None:
@@ -795,6 +864,169 @@ def test_the_fastest_driver_from_the_real_start_is_set_aside_with_the_champion(
     folder = sorted((root / league.SET_ASIDE_FOLDER).iterdir())[-1]
     for name in record_files:
         assert not (root / name).exists() and (folder / name).read_text("utf-8") == "old"
+
+
+def test_a_set_aside_stopped_half_way_is_finished_at_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tmrl_speedrun.forever_training import CHAMPION_UNTIMED_FILE
+    from tmrl_speedrun.kill_blocks import KillBlock
+
+    runs = tmp_path / "runs"
+    root = runs / "lg"
+    spec = league.LeagueSpec(members=league.default_members("lg", 2))
+    cars = [runs / member.name for member in spec.members]
+    lap = "# x,y,z\n" + "".join(f"{x:.1f},40.0,200.0\n" for x in range(0, 300, 5))
+    on_the_lap = KillBlock("Block 1", (150.0, 40.0, 200.0), 10.0, 10.0, 8.0)
+    beside_it = KillBlock("Block 2", (150.0, 40.0, 260.0), 10.0, 10.0, 8.0)
+    said: list[str] = []
+
+    def write_records() -> None:
+        for folder in (root, *cars):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in (BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE):
+                (folder / name).write_text("old", encoding="utf-8")
+            (folder / BEST_LAP_PATH_FILE).write_text(lap, encoding="utf-8")
+        (root / league.BOARD_RECORD_FILE).write_text("old", encoding="utf-8")
+
+    def recorded() -> list[dict[str, Any]]:
+        return json.loads((root / league.KILL_BLOCKS_RECORD_FILE).read_text(encoding="utf-8"))
+
+    real = league.replace_file
+
+    def stop_at_the_leagues_own(after: int) -> list[str]:
+        """The PC goes off at the league's own ``after``-th file (counted from 0)."""
+
+        moved: list[str] = []
+
+        def move(source: Any, target: Any, **how: Any) -> None:
+            if Path(source).parent == root:
+                if len(moved) == after:
+                    raise OSError("the PC went off")
+                moved.append(Path(source).name)
+            real(source, target, **how)
+
+        monkeypatch.setattr(league, "replace_file", move)
+        return moved
+
+    root.mkdir(parents=True)
+    assert not league.set_aside_records(root, runs, spec, (beside_it,), said.append)
+    write_records()
+    # Stopped before the league's own files: every car was told first, and their laps are
+    # put away, while everything of the league's is still there, the blocks record too.
+    stop_at_the_leagues_own(0)
+    with pytest.raises(OSError):
+        league.set_aside_records(root, runs, spec, (beside_it, on_the_lap), said.append)
+    for car in cars:
+        assert (car / CHAMPION_UNTIMED_FILE).is_file()
+        assert not (car / BEST_LAP_RECORD_FILE).exists()
+    assert (root / league.BOARD_RECORD_FILE).is_file() and (root / BEST_LAP_PATH_FILE).is_file()
+    assert recorded() == [beside_it.to_json()]
+    # The next start finds the same reason and finishes the work.
+    monkeypatch.undo()
+    assert league.set_aside_records(root, runs, spec, (beside_it, on_the_lap), said.append)
+    assert "kill blocks changed" in said[-1]
+    for name in (league.BOARD_RECORD_FILE, BEST_LAP_RECORD_FILE, BEST_LAP_PATH_FILE):
+        assert not (root / name).exists()
+    assert recorded() == [beside_it.to_json(), on_the_lap.to_json()]
+
+    # A league from before blocks were noted, stopped among its own files: its reason is
+    # read from its fastest lap's path, which is the last to go, so it is found again.
+    (root / league.KILL_BLOCKS_RECORD_FILE).unlink()
+    for car in cars:
+        (car / CHAMPION_UNTIMED_FILE).unlink()
+    write_records()
+    moved = stop_at_the_leagues_own(2)
+    with pytest.raises(OSError):
+        league.set_aside_records(root, runs, spec, (on_the_lap,), said.append)
+    assert len(moved) == 2 and BEST_LAP_PATH_FILE not in moved
+    assert all((car / CHAMPION_UNTIMED_FILE).is_file() for car in cars)
+    assert (root / BEST_LAP_PATH_FILE).is_file()
+    monkeypatch.undo()
+    assert league.set_aside_records(root, runs, spec, (on_the_lap,), said.append)
+    assert "passes through kill block 'Block 1'" in said[-1]
+    assert not (root / BEST_LAP_PATH_FILE).exists() and not (root / BEST_LAP_INPUTS_FILE).exists()
+    assert recorded() == [on_the_lap.to_json()]
+
+
+def test_a_league_record_names_only_folders_of_its_own_cars(tmp_path: Path) -> None:
+    from tmrl_speedrun.forever_training import CHAMPION_UNTIMED_FILE
+    from tmrl_speedrun.kill_blocks import KillBlock
+
+    for bad in ("..", ".", "../outside", "a/b", "a\\b", "C:x", "", "a b", 7):
+        with pytest.raises(ValueError):
+            league.LeagueMember.from_json({"name": bad, "config": "c.toml", "seed_offset": 1})
+    run_file = tmp_path / RUN_FILE
+    write_run_config(tmp_path, "configs/x.toml")
+    league.record_league_spec(run_file, league.LeagueSpec(members=league.default_members("lg", 1)))
+    raw = json.loads(run_file.read_text(encoding="utf-8"))
+    raw["league"]["members"][0]["name"] = "../../somewhere"
+    run_file.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(league.LeagueError, match="not a car's folder name"):
+        league.read_league_spec(run_file)
+    # A car whose name is not one the league gives its cars: its records are left alone.
+    runs = tmp_path / "runs"
+    root = runs / "lg"
+    own = league.default_members("lg", 1)[0]
+    other = dataclasses.replace(own, name="someone-elses-run")
+    spec = league.LeagueSpec(members=(own, other))
+    for folder in (root, runs / own.name, runs / other.name):
+        folder.mkdir(parents=True)
+        (folder / BEST_LAP_RECORD_FILE).write_text("old", encoding="utf-8")
+    said: list[str] = []
+    first = KillBlock("Block 1", (150.0, 40.0, 200.0), 10.0, 10.0, 8.0)
+    second = KillBlock("Block 2", (150.0, 40.0, 260.0), 10.0, 10.0, 8.0)
+    assert not league.set_aside_records(root, runs, spec, (first,), said.append)
+    assert league.set_aside_records(root, runs, spec, (second,), said.append)
+    assert (runs / own.name / CHAMPION_UNTIMED_FILE).is_file()
+    assert not (runs / own.name / BEST_LAP_RECORD_FILE).exists()
+    assert (runs / other.name / BEST_LAP_RECORD_FILE).read_text("utf-8") == "old"
+    assert not (runs / other.name / CHAMPION_UNTIMED_FILE).exists()
+    assert any("'someone-elses-run' is not one of this league's own" in line for line in said)
+
+
+def _folder_link(link: Path, target: Path) -> bool:
+    """A link from ``link`` to the folder ``target``: a symbolic link, or on Windows a
+    junction (which needs no special rights). False when neither can be made here."""
+
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        pass
+    if os.name == "nt":
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return True
+        except (ImportError, AttributeError, OSError):
+            pass
+    return False
+
+
+def test_a_cars_folder_that_leads_elsewhere_is_left_alone(tmp_path: Path) -> None:
+    from tmrl_speedrun.forever_training import CHAMPION_UNTIMED_FILE
+    from tmrl_speedrun.kill_blocks import KillBlock
+
+    runs = tmp_path / "runs"
+    root = runs / "lg"
+    root.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / BEST_LAP_RECORD_FILE).write_text("not the league's", encoding="utf-8")
+    spec = league.LeagueSpec(members=league.default_members("lg", 2))
+    if not _folder_link(runs / "lg-m02", elsewhere):
+        pytest.skip("no folder link can be made here")
+    (root / BEST_LAP_RECORD_FILE).write_text("old", encoding="utf-8")
+    said: list[str] = []
+    first = KillBlock("Block 1", (150.0, 40.0, 200.0), 10.0, 10.0, 8.0)
+    second = KillBlock("Block 2", (150.0, 40.0, 260.0), 10.0, 10.0, 8.0)
+    assert not league.set_aside_records(root, runs, spec, (first,), said.append)
+    assert league.set_aside_records(root, runs, spec, (second,), said.append)
+    assert (elsewhere / BEST_LAP_RECORD_FILE).read_text("utf-8") == "not the league's"
+    assert not (elsewhere / CHAMPION_UNTIMED_FILE).exists()
+    assert any("'lg-m02' is not one of this league's own" in line for line in said)
 
 
 def test_a_league_without_the_new_options_starts_its_cars_and_learner_as_before(

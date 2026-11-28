@@ -232,6 +232,33 @@ def test_a_maps_best_is_the_fastest_of_all_its_runs_and_test_leagues(tmp_path: P
     assert other.champion is not None and other.champion.champion_s == 30.0
 
 
+def test_a_long_maps_lap_times_count_up_to_its_own_nonfinish_score(tmp_path: Path) -> None:
+    from tmrl_speedrun.panel_records import BEST_LAP_INPUTS, BEST_LAP_RECORD, lap_files
+
+    # A map whose races may last 300 s: its laps of 150 s are lap times, not a test with a
+    # lap that did not finish (that scores 300 s there).
+    long = _run(tmp_path, "long-1", champion_ms=150_000.0, best_ms=140_000)
+    status = json.loads((long / STATUS_FILE).read_text(encoding="utf-8"))
+    (long / STATUS_FILE).write_text(json.dumps(status | {"nonfinish_score_ms": 300_000}), "utf-8")
+    (long / BEST_LAP_RECORD).write_text(json.dumps({"finish_ms": 140_000}), "utf-8")
+    (long / BEST_LAP_INPUTS).write_text("0 press up\n", encoding="utf-8")
+    # A run from before the score was written: 120 s, so 150 s is no lap time there.
+    _run(tmp_path, "old-1", champion_ms=150_000.0, best_ms=110_000)
+    records = {record.run: record for record in scan_runs(tmp_path)}
+    assert records["long-1"].nonfinish_ms == 300_000
+    assert (records["long-1"].champion_s, records["long-1"].best_lap_s) == (150.0, 140.0)
+    assert [lap.seconds for lap in lap_files(tmp_path, records["long-1"])] == [140.0]
+    assert records["old-1"].nonfinish_ms == 120_000
+    assert (records["old-1"].champion_s, records["old-1"].best_lap_s) == (None, 110.0)
+    # Its test averages at or above its own score hold a lap that did not finish.
+    long_dnf = _run(tmp_path, "long-dnf", champion_ms=300_000.0)
+    status = json.loads((long_dnf / STATUS_FILE).read_text(encoding="utf-8"))
+    (long_dnf / STATUS_FILE).write_text(
+        json.dumps(status | {"nonfinish_score_ms": 300_000}), "utf-8"
+    )
+    assert {r.run: r for r in scan_runs(tmp_path)}["long-dnf"].champion_s is None
+
+
 def test_a_maps_fastest_lap_with_kept_inputs_is_named_for_copying(tmp_path: Path) -> None:
     from tmrl_speedrun.panel_records import BEST_LAP_INPUTS, BEST_LAP_RECORD, lap_files
 
@@ -270,6 +297,49 @@ def test_a_live_game_run_belongs_to_the_map_of_its_track(tmp_path: Path) -> None
     _run(tmp_path, "main", champion_ms=50000.0, map_file=None, track="city")
     record = map_records([_track("city", "City", "abc.Map.Gbx", "uid")], scan_runs(tmp_path))[0]
     assert record.champion is not None and record.champion.run == "main"
+
+
+def test_two_maps_whose_files_share_a_name_keep_their_own_runs_and_laps(tmp_path: Path) -> None:
+    from tmrl_speedrun.panel_records import BEST_LAP_INPUTS, BEST_LAP_RECORD
+
+    for track_id, uid in (("forest", "uid-forest"), ("desert", "uid-desert")):
+        folder = tmp_path / "tracks" / track_id
+        folder.mkdir(parents=True)
+        (folder / "track.json").write_text(json.dumps({"map_uid": uid}), encoding="utf-8")
+
+    def keep_lap(folder: Path, finish_ms: int) -> None:
+        (folder / BEST_LAP_RECORD).write_text(json.dumps({"finish_ms": finish_ms}), "utf-8")
+        (folder / BEST_LAP_INPUTS).write_text("0 seed 1\n0 accel 1\n", encoding="utf-8")
+
+    # Both maps' files are called Track.Map.Gbx; the runs know their maps by their tracks.
+    forest = _run(tmp_path, "forest-1", champion_ms=20000.0, map_file="Track.Map.Gbx",
+                  track="forest")  # fmt: skip
+    keep_lap(forest, 19_900)
+    desert = _run(tmp_path, "desert-1", champion_ms=30000.0, map_file="Track.Map.Gbx",
+                  track="desert")  # fmt: skip
+    keep_lap(desert, 29_900)
+    # One whose map is not known: its file's name is both maps', so it is neither's.
+    keep_lap(_run(tmp_path, "nameless", champion_ms=10000.0, map_file="Track.Map.Gbx"), 9_900)
+    tracks = [
+        _track("forest", "Forest", "Track.Map.Gbx", "uid-forest"),
+        _track("desert", "Desert", "track.map.gbx", "uid-desert"),
+    ]
+    runs = scan_runs(tmp_path)
+    assert {run.run: run.map_uid for run in runs} == {
+        "forest-1": "uid-forest", "desert-1": "uid-desert", "nameless": "",
+    }  # fmt: skip
+    desert_map, forest_map = map_records(tracks, runs, tmp_path)
+    assert forest_map.runs == 1 and forest_map.champion is not None
+    assert (forest_map.champion.run, forest_map.champion.champion_s) == ("forest-1", 20.0)
+    assert desert_map.runs == 1 and desert_map.champion is not None
+    assert desert_map.champion.run == "desert-1"
+    # The lap to copy is the map's own, not the other map's (nor the unknown run's).
+    assert forest_map.fastest_inputs is not None and forest_map.fastest_inputs.run == "forest-1"
+    assert desert_map.fastest_inputs is not None and desert_map.fastest_inputs.run == "desert-1"
+    # A run whose map is not known still goes by its file's name where one map has it.
+    _run(tmp_path, "unique", champion_ms=15000.0, map_file="Only.Map.Gbx")
+    only = map_records([_track("only", "Only", "Only.Map.Gbx", "uid-only")], scan_runs(tmp_path))
+    assert only[0].champion is not None and only[0].champion.run == "unique"
 
 
 # --------------------------------------------------------------------------------------

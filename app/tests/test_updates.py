@@ -6,6 +6,7 @@ No test here touches a network: the website is a stand-in that answers from memo
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import importlib.util
@@ -932,13 +933,14 @@ def test_one_unsafe_name_and_the_whole_zip_is_refused(tmp_path: Path, case: str)
     with pytest.raises(UpdateError, match=words) as refused:
         updates.plan(path, root, "0.3")
     assert refused.value.intact
-    # The whole way (download, check, put in place) refuses it too, and nothing at all is
-    # written: not in the trainer's folder and not next to it.
+    # The whole way (download, check, put in place) refuses it too, and nothing is written:
+    # not in the trainer's folder and not next to it. Only the update's lock file stays in
+    # its workplace (taken before the download, as after any update).
     path.unlink()
     with pytest.raises(UpdateError):
         updates.install(update_for(packed), root, opener=Site(download=packed))
     assert trainer(root) == before
-    assert workplace(root) == []
+    assert workplace(root) == ["update.lock"]
     assert sorted(item.name for item in tmp_path.iterdir()) == ["trainer"]
 
 
@@ -1113,6 +1115,97 @@ def test_a_zip_that_changed_after_it_was_checked_is_not_unpacked(tmp_path: Path)
         updates.apply(steps, root)
     assert trainer(root) == before
     assert not [name for name in workplace(root) if name.startswith(("staging", "backup"))]
+
+
+def test_the_download_is_read_once_and_must_be_the_bytes_that_were_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = install_old(tmp_path / "trainer")
+    before = trainer(root)
+    packed = make_zip()
+    other = make_zip({**new_files(), "tools/extra.py": "slipped in afterwards"})
+    real_fetch = updates.fetch
+
+    def fetch_then_swap(update: Update, folder: Any, **how: Any) -> Path:
+        path = real_fetch(update, folder, **how)
+        path.write_bytes(other)  # another program changes the file after its checks
+        return path
+
+    monkeypatch.setattr(updates, "fetch", fetch_then_swap)
+    with pytest.raises(UpdateError, match="changed after it was checked") as refused:
+        updates.install(update_for(packed), root, opener=Site(download=packed))
+    assert refused.value.intact and trainer(root) == before
+    assert workplace(root) == ["update.lock"]
+    monkeypatch.setattr(updates, "fetch", real_fetch)
+    # The whole way reads the file once: checked, planned and unpacked from those bytes.
+    reads: list[Path] = []
+    real_read = updates._read_zip
+
+    def read(path: Path) -> bytes:
+        reads.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(updates, "_read_zip", read)
+    assert updates.install(update_for(packed), root, opener=Site(download=packed)).version == "0.3"
+    assert len(reads) == 1
+    # A plan names the fingerprint of what it checked; other bytes, or none, are refused.
+    second = install_old(tmp_path / "second")
+    steps = updates.plan(saved(second, packed), second, "0.3")
+    assert steps.sha256 == hashlib.sha256(packed).hexdigest()
+    for odd, given in ((steps, other), (dataclasses.replace(steps, sha256=""), None)):
+        with pytest.raises(UpdateError, match="changed after it was checked"):
+            updates.apply(odd, second, data=given)
+    assert updates.installed_version(second) == "0.2"
+
+
+def _folder_link(link: Path, target: Path) -> bool:
+    """A link from ``link`` to the folder ``target``: a symbolic link, or on Windows a
+    junction (which needs no special rights). False when neither can be made here."""
+
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        pass
+    if os.name == "nt":
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return True
+        except (ImportError, AttributeError, OSError):
+            pass
+    return False
+
+
+def test_nothing_is_moved_through_a_tracks_folder_that_is_a_link(tmp_path: Path) -> None:
+    root = install_old(tmp_path / "trainer")
+    collection = tmp_path / "my-track-collection"
+    shutil.move(str(root / "tracks"), str(collection))
+    if not _folder_link(root / "tracks", collection):
+        pytest.skip("no folder link can be made here")
+    theirs = tree(collection)
+    steps = updates.plan(saved(root, make_zip()), root, "0.3")
+    with pytest.raises(UpdateError, match="tracks/ in this folder is a link") as refused:
+        updates.apply(steps, root)
+    # Nothing was moved, here or in the linked folder, and nothing is left half done.
+    assert refused.value.intact and tree(collection) == theirs
+    assert updates.installed_version(root) == "0.2"
+    assert (root / "src" / "tmrl_speedrun" / "updates.py").read_text() == "old updater"
+    assert not [name for name in workplace(root) if name.startswith(("staging", "backup"))]
+
+    # Going back is refused the same way: a folder updated with tracks/ as it was, whose
+    # tracks/ is made a link afterwards.
+    second = install_old(tmp_path / "second")
+    apply_new(second)
+    later = tmp_path / "later-collection"
+    shutil.move(str(second / "tracks"), str(later))
+    assert _folder_link(second / "tracks", later)
+    theirs = tree(later)
+    with pytest.raises(UpdateError, match="tracks/ in this folder is a link") as refused:
+        updates.rollback(second)
+    assert refused.value.intact and tree(later) == theirs
+    assert updates.installed_version(second) == "0.3" and len(updates.backups(second)) == 1
 
 
 def test_a_zip_that_lies_about_a_files_size_is_refused_when_unpacked(tmp_path: Path) -> None:
@@ -1336,6 +1429,56 @@ def test_two_updates_never_work_in_one_folder_at_once(tmp_path: Path) -> None:
     finally:
         held.close()
     assert trainer(root) == before
+
+
+def test_a_second_update_never_downloads_while_one_is_at_work(tmp_path: Path) -> None:
+    root = install_old(tmp_path)
+    before = trainer(root)
+    packed = make_zip()
+    # Another update (the starter's while UPDATE runs, say) holds the folder's lock: this one
+    # says so before it downloads anything, and touches nothing.
+    held = hold(root / ".update" / "update.lock")
+    site = Site(download=packed)
+    try:
+        with pytest.raises(UpdateError, match="Another update is already at work"):
+            updates.install(update_for(packed), root, opener=site)
+    finally:
+        held.close()
+    assert site.asked == [] and trainer(root) == before
+    assert workplace(root) == ["update.lock"]
+
+    # The lock is held from before the download to the end: while this update downloads,
+    # another cannot take it. Its partial file has a name of its own.
+    seen: dict[str, Any] = {}
+
+    class Watching(Site):
+        def __call__(self, url: str, timeout: float) -> Answer:
+            probe = (root / ".update" / "update.lock").open("a+b")
+            try:
+                seen["free"] = try_lock(probe)
+            finally:
+                probe.close()
+            return super().__call__(url, timeout)
+
+    done = updates.install(update_for(packed), root, opener=Watching(download=packed))
+    assert done.version == "0.3" and seen["free"] is False
+
+
+def test_each_download_writes_a_partial_file_of_its_own(tmp_path: Path) -> None:
+    packed = make_zip()
+    names: list[str] = []
+
+    class Looking(Answer):
+        def read(self, size: int = -1) -> bytes:
+            names.extend(path.name for path in (tmp_path / ".update").glob("*.part"))
+            return super().read(size)
+
+    for _ in range(2):
+        path = updates.fetch(update_for(packed), tmp_path, opener=Site(download=Looking(packed)))
+        assert path.read_bytes() == packed
+    parts = sorted(set(names))
+    assert len(parts) == 2 and all(name.startswith(f"{TOP}-0.3.zip.") for name in parts)
+    assert workplace(tmp_path) == [f"{TOP}-0.3.zip"]  # neither is left
 
 
 def test_a_source_checkout_is_never_updated_over(tmp_path: Path) -> None:

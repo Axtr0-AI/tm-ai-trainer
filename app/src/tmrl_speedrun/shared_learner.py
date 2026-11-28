@@ -80,6 +80,13 @@ CHUNK_FIELDS = (
     "reward_components",
 )
 SPOOL_ROWS = 4_000  # a car sends what it has at the end of each lap, or sooner at this many
+# ... at least: a car's spool holds a whole race (``race_spool_rows``), so that a lap that
+# reached the finish goes to the learner in one piece, tagged as one, however long it is.
+# A race's rows beyond its decisions: the n-step tail, and some to spare.
+SPOOL_SPARE_ROWS = 256
+# What a row takes in a message beyond its two observations (actions, reward, its parts,
+# flags, a PPO car's columns), generously.
+ROW_EXTRA_BYTES = 256
 PENDING_CHUNKS = 64  # what a car keeps while the learner cannot be reached
 SERVER_CHUNKS = 4_096  # what the learner holds unread before the oldest is dropped
 DEFAULT_BATCH_SIZE = 4_096
@@ -144,6 +151,24 @@ LAP_TIME_FIELD = "lap_ms"
 # buffer would otherwise just hold the last half minute of driving, and a lap that found a
 # faster way would be gone again before it was learned from.
 FAST_LAP_MARGIN = 0.01
+
+
+def race_spool_rows(
+    race_limit_s: float, decisions_per_s: float, n_step: int, observation_dim: int
+) -> int:
+    """How many rows a car's spool takes before it sends them in the middle of a race:
+    every row a race can make (its decisions, its n-step tail and some to spare), so that
+    a lap that reached the finish is sent whole, as one finished lap, at its end. With
+    SPOOL_ROWS (4,000) a race over 200 s was sent in pieces, and only its last piece was
+    kept apart as a finished lap. Never fewer than SPOOL_ROWS, and never so many that one
+    message would carry more than half of what the learner takes from a car
+    (MAX_CAR_MESSAGE_BYTES): only a race of about an hour comes near that."""
+
+    rows = int(np.ceil(max(0.0, race_limit_s) * max(0.0, decisions_per_s)))
+    rows += max(0, int(n_step)) + SPOOL_SPARE_ROWS
+    row_bytes = 8 * max(1, int(observation_dim)) + ROW_EXTRA_BYTES
+    most = (MAX_CAR_MESSAGE_BYTES // 2) // row_bytes
+    return max(SPOOL_ROWS, min(rows, most))
 
 
 def keeps_finished_lap(lap_ms: int | None, fastest_ms: int | None, *, buffer_full: bool) -> bool:
@@ -484,12 +509,15 @@ class RemoteLearnerLink:
         *,
         address: tuple[str, int] | None = None,
         use_average: bool = False,
+        max_rows: int = SPOOL_ROWS,
     ) -> None:
         self.root = root
         self.member = member
         # Take the learner's averaged driver when it sends one (the cars that test do).
         self.use_average = use_average
-        self.spool = RowSpool()
+        # A car gives the rows of its longest race (``race_spool_rows``): a lap that reached
+        # the finish is then never sent in pieces, of which only the last would be tagged.
+        self.spool = RowSpool(max_rows=max(1, int(max_rows)))
         self.version = 0
         self.updates = 0
         self.metrics: dict[str, float] | None = None
@@ -798,6 +826,7 @@ class SharedLearner:
         log: Callable[[str], None] = print,
         ppo_settings: Any | None = None,
         kill_blocks: Sequence[KillBlock] | None = None,
+        track_record: Path | None = None,
     ) -> None:
         from tmrl_speedrun.algorithms.iqn import METHOD_IQN, IQNLearner
         from tmrl_speedrun.algorithms.league_methods import (
@@ -834,6 +863,18 @@ class SharedLearner:
             problems = recipe_problems(method, config)
             if problems:
                 raise ValueError(f"{title} cannot learn from this recipe: " + "; ".join(problems))
+            # Its own rule waits for this many rows in the replay before any update
+            # (``league_methods``), whatever this learner's own warm-up: in a smaller replay
+            # it would wait for ever, and the league would drive on with a driver that never
+            # learns.
+            starts = int(method_settings.learning_starts)
+            if starts > capacity:
+                raise ValueError(
+                    f"{title} first learns once its replay holds {starts:,} rows "
+                    f"(learning_starts), but this replay holds only {capacity:,}: it would "
+                    "never learn. Give the league a larger replay, or the method a smaller "
+                    "learning_starts."
+                )
         elif method_settings is not None:
             raise ValueError("CrossQ or REDQ settings are for a CrossQ or REDQ learner")
         # PPO follows its own rules (no replay, no budget): its branches are its own.
@@ -910,8 +951,14 @@ class SharedLearner:
         self._long_rows_said = False
         # The map's kill blocks as this learner was started with them (``None``: not known).
         # They are written with the finished laps kept apart, and kept laps driven before a
-        # block was added, moved or resized are not taken back (``load_finished``).
+        # block was added, moved or resized are not taken back (``load_finished``). They are
+        # written with the saved replay too, which is not taken back after any change to
+        # the blocks (``load_replay``).
         self.kill_blocks = None if kill_blocks is None else tuple(kill_blocks)
+        # The file of the track's record the blocks were read from (``None``: not known). A
+        # save from before blocks were written with it is taken back on a map with blocks
+        # only if it is newer than this file (``_saved_after_track_record``).
+        self.track_record = track_record
         # The recipes cap how far one update may move the driver and undo any update that
         # goes over. With large batches every update went over: in the first GPU run the
         # cap undid all of them from minute 15 on, so the driver stopped changing while the
@@ -1342,26 +1389,41 @@ class SharedLearner:
         return exact, rows
 
     def save_replay(self, folder: Path, state_id: str) -> None:
+        """Write the replay for the next session. The map's kill blocks go with it, so that
+        a replay driven under other blocks is not taken back later (``load_replay``)."""
+
         folder.mkdir(parents=True, exist_ok=True)
         meta = folder / REPLAY_CACHE_META
         meta.unlink(missing_ok=True)  # while the arrays are written the cache is nobody's
         replay = self.replay
         for name in CHUNK_FIELDS:
             np.save(folder / f"{name}.npy", stored_rows(replay, name))
-        meta.write_text(
-            json.dumps(
-                {
-                    "state_id": state_id,
-                    "size": replay.size,
-                    "observation_dim": replay.observation_dim,
-                    "total_inserted": replay.total_inserted,
-                }
-            ),
-            encoding="utf-8",
-        )
+        record: dict[str, Any] = {
+            "state_id": state_id,
+            "size": replay.size,
+            "observation_dim": replay.observation_dim,
+            "total_inserted": replay.total_inserted,
+        }
+        if self.kill_blocks is not None:
+            record["kill_blocks"] = [block.to_json() for block in self.kill_blocks]
+        meta.write_text(json.dumps(record), encoding="utf-8")
 
     def load_replay(self, folder: Path, state_id: str) -> int:
-        """Take back the replay saved with the state ``state_id``; anything else is left."""
+        """Take back the replay saved with the state ``state_id``; anything else is left.
+
+        A replay saved under other kill blocks than this learner's is left too, whatever
+        changed: a block added, moved, resized or taken away. Its races ended where the
+        blocks were then, and the learner would keep learning those ends. It starts instead
+        with an empty replay, which the cars fill under the blocks as they are now.
+
+        A replay saved before blocks were recorded with it (by version 0.5 or before), on a
+        map that has blocks now, is taken back only if it was saved after the track's record
+        was last written: the record holds the blocks, so they have not changed since.
+        Otherwise it is left out, as a block may have changed over it. (A learner that is
+        not told the record's file takes it back, and says that whether the blocks changed
+        is not known.) Its next save records today's blocks, so that from then on a change
+        to them leaves it out too.
+        """
 
         try:
             meta = json.loads((folder / REPLAY_CACHE_META).read_text(encoding="utf-8"))
@@ -1372,6 +1434,21 @@ class SharedLearner:
             or meta.get("state_id") != state_id
             or meta.get("observation_dim") != self.replay.observation_dim
         ):
+            return 0
+        if not self._replay_blocks_allow(meta):
+            return 0
+        unrecorded = bool(self.kill_blocks) and "kill_blocks" not in meta
+        judged = unrecorded and self.track_record is not None
+        if judged and not self._saved_after_track_record(folder / REPLAY_CACHE_META):
+            rows = meta.get("size")
+            self.log(
+                "The saved replay"
+                + (f" ({rows:,} rows)" if isinstance(rows, int) else "")
+                + " was saved before the map's kill blocks were saved with it, and before "
+                "the track's record was last written, so the blocks may have changed since: "
+                "it is left out. The learner starts with an empty replay and fills it from "
+                "the cars under the blocks as they are now."
+            )
             return 0
         try:
             chunk = {name: np.load(folder / f"{name}.npy", mmap_mode="r") for name in CHUNK_FIELDS}
@@ -1396,7 +1473,59 @@ class SharedLearner:
             return 0
         self.rows = max(self.rows, int(meta.get("total_inserted", added)))
         self.replay.total_inserted = max(self.replay.total_inserted, self.rows)
+        if added and unrecorded:
+            # Which blocks these rows met was never written down (a replay saved by version
+            # 0.5 or before). Its next save records them.
+            self.log(
+                f"The saved replay ({added:,} rows) was saved before the map's kill blocks "
+                "were saved with it, "
+                + (
+                    "but after the track's record was last written, so they have not changed "
+                    "since. It is taken back"
+                    if judged
+                    else "so whether they changed since is not known. It is taken back as before"
+                )
+                + "; from now on a change to the blocks leaves it out."
+            )
         return added
+
+    def _saved_after_track_record(self, saved: Path) -> bool:
+        """Whether the file ``saved`` was written after the track's record last was (so the
+        map's blocks have not changed since it was). ``False`` when either cannot be read."""
+
+        if self.track_record is None:
+            return False
+        try:
+            return saved.stat().st_mtime > self.track_record.stat().st_mtime
+        except OSError:
+            return False
+
+    def _replay_blocks_allow(self, meta: dict[str, Any]) -> bool:
+        """Whether the saved replay was driven under the kill blocks there are now."""
+
+        if self.kill_blocks is None or "kill_blocks" not in meta:
+            return True  # not known here, or a replay from before blocks were recorded
+        try:
+            recorded = kill_blocks_from_json(meta["kill_blocks"])
+        except KillBlockError:
+            recorded = None
+        # The same boxes, whatever they are called: each block now was there then, and each
+        # block then is there now. (Unlike the kept finished laps, a block taken away counts
+        # too: the replay holds races that ended in it.)
+        if (
+            recorded is not None
+            and laps_still_allowed(recorded, self.kill_blocks)
+            and laps_still_allowed(self.kill_blocks, recorded)
+        ):
+            return True
+        rows = meta.get("size")
+        self.log(
+            "The map's kill blocks changed since the saved replay was written"
+            + (f" ({rows:,} rows)" if isinstance(rows, int) else "")
+            + ": it is left out, as its races ended under the old blocks. The learner starts "
+            "with an empty replay and fills it from the cars under the blocks as they are now."
+        )
+        return False
 
     def save_finished(self, folder: Path) -> None:
         """Write the laps that reached the finish next to the replay cache. Unlike the
@@ -1432,10 +1561,12 @@ class SharedLearner:
         Laps kept under other kill blocks than this learner's are left out when a block has
         been added, moved or resized since (a block taken away rules out no lap): they may
         drive through the new block, and the learner would keep learning the way the block
-        closed. A store written before blocks were recorded with it is taken back as it is,
-        and said on a map with blocks: whether one was added over its laps before is not
-        known. Its next save records today's blocks, so that from then on a block added,
-        moved or resized leaves those laps out too.
+        closed. A store written before blocks were recorded with it, on a map that has
+        blocks now, is taken back only if it was written after the track's record last was
+        (the record holds the blocks, so none was added over its laps since); otherwise it is
+        left out. (A learner that is not told the record's file takes it back, and says that
+        whether a block was added over its laps is not known.) Its next save records today's
+        blocks, so that from then on a block added, moved or resized leaves those laps out.
         """
 
         kept = self.finished
@@ -1446,6 +1577,22 @@ class SharedLearner:
             if meta.get("observation_dim") != kept.observation_dim:
                 return 0
             if not self._finished_blocks_allow(meta):
+                return 0
+            unrecorded = bool(self.kill_blocks) and "kill_blocks" not in meta
+            judged = unrecorded and self.track_record is not None
+            if judged and not self._saved_after_track_record(folder / FINISHED_META):
+                laps = meta.get("kept_laps")
+                self.log(
+                    "The kept finished laps"
+                    + (
+                        f" ({laps:,} lap{'' if laps == 1 else 's'})"
+                        if isinstance(laps, int)
+                        else ""
+                    )
+                    + " were saved before the map's kill blocks were saved with them, and "
+                    "before the track's record was last written, so a block may have been "
+                    "added over them since: they are left out, with the fastest lap time."
+                )
                 return 0
             chunk = {
                 name: np.load(folder / f"{FINISHED_PREFIX}{name}.npy", mmap_mode="r")
@@ -1461,15 +1608,21 @@ class SharedLearner:
         fastest = meta.get("fastest_lap_ms")
         if isinstance(fastest, int) and fastest > 0:
             self.fastest_lap_ms = fastest
-        if added and self.kill_blocks and "kill_blocks" not in meta:
+        if added and unrecorded:
             # Which blocks these laps met was never written down (a store saved before
             # version 0.5). Leaving the blocks out of its next save as well would only let
             # every later block change keep them too.
             self.log(
                 f"The kept finished laps ({added:,} rows) were saved before the map's kill "
-                "blocks were saved with them, so whether a block was added over them before "
-                "now is not known. They are taken back as before; from now on a block added, "
-                "moved or resized leaves them out."
+                "blocks were saved with them, "
+                + (
+                    "but after the track's record was last written, so no block was added "
+                    "over them since. They are taken back"
+                    if judged
+                    else "so whether a block was added over them before now is not known. "
+                    "They are taken back as before"
+                )
+                + "; from now on a block added, moved or resized leaves them out."
             )
         # What is on the disk is what was just read: nothing to write until a new lap.
         self._finished_written_at = time.monotonic()

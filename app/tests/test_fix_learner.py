@@ -7,7 +7,8 @@
   trained critics of a league's learner needs no such warm-up.
 * Rows from a run trained with longer n-step returns are left out instead of crashing.
 * A learner continuing with a replay smaller than its usual wait still learns again.
-* Finished laps kept under other kill blocks are not taken back.
+* Finished laps kept under other kill blocks are not taken back. The same for the learner's
+  main replay (28 November), which any change to the blocks leaves out.
 * A car's replay is saved without copies of itself in memory; old saved replays still load.
 * A car's old state becomes its backup by a second name, not a copy, and the newest state
   is never missing during a save; the learner's kept finished laps are written less often.
@@ -720,6 +721,278 @@ def test_kept_laps_with_no_record_of_their_blocks_are_said_and_watched_from_now_
     for blocks in ((), None):
         _plain, rows, lines = reload(blocks, keep)
         assert rows == 150 and not any("is not known" in line for line in lines)
+
+
+# The learner's main replay and the map's kill blocks (28 November 2026): it is not taken
+# back after any change to the blocks, the way the kept finished laps are not.
+
+
+def _learner_with_replay(root: Path, blocks: Any, folder: Path, rows: int = 120) -> None:
+    learner = SharedLearner(
+        _league_config(), OBS, root, batch_size=64, capacity=500, kill_blocks=blocks
+    )
+    add_chunk(learner.replay, _chunk(_rows(rows)))
+    learner.save_replay(folder, "state-1")
+
+
+def _replay_reload(
+    tmp_path: Path, blocks: Any, folder: Path, state_id: str = "state-1"
+) -> tuple[SharedLearner, int, list[str]]:
+    lines: list[str] = []
+    learner = SharedLearner(
+        _league_config(), OBS, tmp_path / "b", batch_size=64, capacity=500,
+        kill_blocks=blocks, log=lines.append,
+    )  # fmt: skip
+    return learner, learner.load_replay(folder, state_id), lines
+
+
+def test_a_saved_replay_is_left_out_after_any_change_to_the_kill_blocks(tmp_path: Path) -> None:
+    first, second = _block("first", 0.0), _block("second", 100.0)
+    cache = tmp_path / "cache"
+    _learner_with_replay(tmp_path / "a", (first,), cache)
+    meta = json.loads((cache / shared_learner.REPLAY_CACHE_META).read_text(encoding="utf-8"))
+    assert meta["kill_blocks"] == [first.to_json()]
+
+    # The same blocks (whatever they are called now), or blocks not known: taken back.
+    for blocks in ((first,), (_block("renamed", 0.0),), None):
+        learner, rows, lines = _replay_reload(tmp_path, blocks, cache)
+        assert rows == 120 and learner.replay.size == 120 and learner.rows == 120
+        assert not any("kill blocks" in line for line in lines)
+    # A block added, moved or taken away: left out, said in one line, and the learner starts
+    # with an empty replay.
+    for blocks in ((first, second), (_block("first", 5.0),), ()):
+        learner, rows, lines = _replay_reload(tmp_path, blocks, cache)
+        assert rows == 0 and learner.replay.size == 0 and learner.rows == 0
+        said = [line for line in lines if "kill blocks changed" in line]
+        assert len(said) == 1 and "saved replay was written (120 rows)" in said[0]
+        assert "starts with an empty replay" in said[0]
+
+
+def test_an_old_saved_replay_with_no_record_of_its_blocks_still_loads_and_is_watched(
+    tmp_path: Path,
+) -> None:
+    first, second = _block("first", 0.0), _block("second", 100.0)
+    cache = tmp_path / "cache"
+    # Blocks not known when it was saved: its meta has exactly the keys of a replay saved by
+    # version 0.5.
+    _learner_with_replay(tmp_path / "a", None, cache)
+    meta = json.loads((cache / shared_learner.REPLAY_CACHE_META).read_text(encoding="utf-8"))
+    assert set(meta) == {"state_id", "size", "observation_dim", "total_inserted"}
+
+    # On a map with blocks: taken back as before, and said once.
+    learner, rows, lines = _replay_reload(tmp_path, (first,), cache)
+    assert rows == 120 and learner.replay.size == 120
+    said = [line for line in lines if "is not known" in line]
+    assert len(said) == 1 and "saved replay (120 rows)" in said[0]
+    # Its next save records the blocks of now, so that a change later leaves it out.
+    out = tmp_path / "out"
+    learner.save_replay(out, "state-2")
+    saved = json.loads((out / shared_learner.REPLAY_CACHE_META).read_text(encoding="utf-8"))
+    assert saved["kill_blocks"] == [first.to_json()]
+    _later, rows, lines = _replay_reload(tmp_path, (first, second), out, "state-2")
+    assert rows == 0 and any("kill blocks changed" in line for line in lines)
+    _same, rows, lines = _replay_reload(tmp_path, (first,), out, "state-2")
+    assert rows == 120 and not any("is not known" in line for line in lines)
+
+    # On a map with no blocks, or blocks not known here, there is nothing to say.
+    for blocks in ((), None):
+        _plain, rows, lines = _replay_reload(tmp_path, blocks, cache)
+        assert rows == 120 and not any("is not known" in line for line in lines)
+
+
+def test_the_learner_in_wsl_or_here_gets_the_tracks_blocks_and_leaves_an_old_replay(
+    tmp_path: Path, started: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tmrl_speedrun.forever_league import LeagueSpec, SharedLearnerSpec, default_members
+    from tmrl_speedrun.this_pc import LEARNER_HERE, LEARNER_WSL, ThisPC
+    from tmrl_speedrun.tracks import apply_track, read_track
+
+    # Both places a league can start its learner (in WSL, or here) tell it the league's
+    # track, from which it reads the blocks as they are now.
+    spec = importlib.util.spec_from_file_location(
+        "train_forever_replay_blocks_fix", ROOT / "tools" / "train_forever.py"
+    )
+    assert spec is not None and spec.loader is not None
+    trainer_tool = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = trainer_tool  # its dataclasses look themselves up there
+    spec.loader.exec_module(trainer_tool)
+    track = read_track(ROOT / "tracks", "tmrl-train")
+    league = LeagueSpec(
+        members=default_members("lg", 3), shared_learner=SharedLearnerSpec("cuda", 256, 1)
+    )
+    # A learner in WSL is only started from Windows: its paths are made from drive letters.
+    places = (LEARNER_WSL, LEARNER_HERE) if os.name == "nt" else (LEARNER_HERE,)
+    for place in places:
+        monkeypatch.setattr(trainer_tool, "THIS_PC", ThisPC(gpu_learner=place))
+        command = trainer_tool.shared_learner_command(tmp_path / "lg", league, track, None)
+        assert command[command.index("--track") + 1] == "tmrl-train"
+        assert (command[0] == "wsl.exe") == (place == LEARNER_WSL)
+
+    # A replay saved under other blocks is not taken back by the learner so started: this
+    # map has none now, and one saved with a block holds races that ended in it.
+    assert track.kill_blocks == ()
+    config = apply_track(load_config(ROOT / LEAGUE_CONFIG), track)
+    dim = shared_learner.observation_dim_for(config)
+    tool = _load_tool()
+    for blocks, kept in (((_block("old", 0.0),), 0), ((), 300)):
+        root = tmp_path / f"league-{kept}"
+        first = SharedLearner(config, dim, root, batch_size=64, capacity=1_000, kill_blocks=blocks)
+        add_chunk(first.replay, _chunk_for(first, 300))
+        first.save(root / "cache")
+        assert tool.main([*_tool_args(root), "--track", "tmrl-train"]) == 0
+        assert started["learner"].replay.size == kept
+        text = (root / "learner-console.log").read_text(encoding="utf-8")
+        assert ("kill blocks changed since the saved replay" in text) == (kept == 0)
+        assert f"with {kept:,} replay rows kept" in text
+        # It is told the record's file too, which an old save is judged by.
+        assert started["learner"].track_record == ROOT / "tracks" / "tmrl-train" / "track.json"
+    assert tool.main(_tool_args(tmp_path / "no-track")) == 0
+    assert started["learner"].track_record is None
+
+
+# An old save (no blocks recorded with it, as version 0.5 wrote them) on a map that has
+# blocks now: taken back only if it is newer than the track's record.
+
+
+def _at(path: Path, seconds: float) -> None:
+    os.utime(path, (seconds, seconds))
+
+
+def test_an_old_save_on_a_map_with_blocks_comes_back_only_if_newer_than_the_record(
+    tmp_path: Path,
+) -> None:
+    first = _block("first", 0.0)
+    record = tmp_path / "tracks" / "t" / "track.json"
+    record.parent.mkdir(parents=True)
+    record.write_text("{}", encoding="utf-8")
+    cache = tmp_path / "cache"
+    # Saves with no blocks recorded with them, as version 0.5 wrote them.
+    _learner_with_replay(tmp_path / "a", None, cache)
+    _learner_with_laps(tmp_path / "f", None).save_finished(cache)
+    metas = (cache / shared_learner.REPLAY_CACHE_META, cache / shared_learner.FINISHED_META)
+    assert all("kill_blocks" not in json.loads(meta.read_text(encoding="utf-8")) for meta in metas)
+
+    def reload(blocks: Any, track_record: Path | None) -> tuple[SharedLearner, int, int, list[str]]:
+        lines: list[str] = []
+        learner = SharedLearner(
+            _league_config(), OBS, tmp_path / "b", batch_size=64, capacity=500,
+            finished_capacity=400, kill_blocks=blocks, track_record=track_record,
+            log=lines.append,
+        )  # fmt: skip
+        return learner, learner.load_replay(cache, "state-1"), learner.load_finished(cache), lines
+
+    # Saved after the record was last written: the blocks have not changed since. Taken
+    # back, and said.
+    _at(record, 1_000_000.0)
+    for meta in metas:
+        _at(meta, 2_000_000.0)
+    learner, rows, laps, lines = reload((first,), record)
+    assert rows == 120 and laps == 150 and learner.fastest_lap_ms == 16_000
+    said = [line for line in lines if "after the track's record was last written" in line]
+    assert len(said) == 2 and "saved replay (120 rows)" in said[0]
+    assert "kept finished laps (150 rows)" in said[1]
+
+    # Saved before it: a block may have changed since. Left out, one line each.
+    _at(record, 3_000_000.0)
+    learner, rows, laps, lines = reload((first,), record)
+    assert rows == 0 and laps == 0 and learner.replay.size == 0
+    assert learner.finished is not None and learner.finished.size == 0
+    assert learner.fastest_lap_ms is None
+    said = [line for line in lines if "may have" in line]
+    assert len(said) == 2 and all("left out" in line for line in said)
+    assert "saved replay (120 rows)" in said[0] and "kept finished laps (1 lap)" in said[1]
+    # A record that cannot be read cannot show it either.
+    _learner, rows, laps, _lines = reload((first,), tmp_path / "gone" / "track.json")
+    assert rows == 0 and laps == 0
+
+    # On a map with no blocks now, or blocks not known: as before, and nothing to say.
+    for blocks in ((), None):
+        _plain, rows, laps, lines = reload(blocks, record)
+        assert rows == 120 and laps == 150
+        assert not any("kill blocks" in line for line in lines)
+    # Not told the record's file (a learner made outside the learner command): as before.
+    _told_nothing, rows, laps, lines = reload((first,), None)
+    assert rows == 120 and laps == 150
+    assert len([line for line in lines if "is not known" in line]) == 2
+
+
+# Where a learner in WSL keeps the replay (version 0.5.1): named after the league's whole
+# folder, the same on both sides.
+
+
+def _trainer_tool() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "train_forever_replay_name_fix", ROOT / "tools" / "train_forever.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look themselves up there
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.skipif(os.name != "nt", reason="WSL's paths are made from a Windows drive")
+def test_both_sides_name_a_leagues_replay_folder_in_wsl_alike(tmp_path: Path) -> None:
+    from tmrl_speedrun.wsl_replay_cache import WSL_REPLAY_FOLDER, wsl_replay_name
+
+    trainer = _trainer_tool()
+    tool = _load_tool()
+    for league in ("x", "q-night-1-a", "lg é 2"):
+        # What the learner is given as --run (shared_learner_command), and what it makes of
+        # it: Path(), never resolved.
+        given = trainer.wsl_path(trainer.RUNS_ROOT / league)
+        assert given.startswith("/mnt/") and given.endswith(f"/runs/forever/{league}")
+        learner_side = tool.replay_cache_for(Path(given), None)
+        assert learner_side == Path.home() / WSL_REPLAY_FOLDER / wsl_replay_name(given)
+        assert trainer.wsl_replay_folder(given) == f"{WSL_REPLAY_FOLDER}/{learner_side.name}"
+        assert learner_side.name.startswith(f"{league}-")
+    # Two copies' leagues of the same name get two folders; a path's capitals do not count.
+    one = wsl_replay_name("/mnt/c/Users/me/tm-ai-trainer/runs/forever/x")
+    other = wsl_replay_name("/mnt/d/tm-ai-trainer/runs/forever/x")
+    assert one != other and one.startswith("x-") and other.startswith("x-")
+    assert wsl_replay_name("/mnt/c/users/ME/TM-AI-trainer/runs/forever/x") == one
+    # A learner on this side, or on native Linux, keeps it in the league's folder, as
+    # before; one asked for a place keeps it there.
+    assert tool.replay_cache_for(tmp_path / "x", None) == tmp_path / "x" / "learner-replay"
+    assert tool.replay_cache_for(Path("/home/me/runs/forever/x"), None) == Path(
+        "/home/me/runs/forever/x/learner-replay"
+    )
+    assert tool.replay_cache_for(Path("/mnt/c/a/x"), str(tmp_path)) == tmp_path
+
+
+def test_a_replay_kept_under_the_league_name_alone_moves_only_if_it_is_this_leagues(
+    tmp_path: Path,
+) -> None:
+    tool = _load_tool()
+    home = tmp_path / "home" / "tmrl-runs" / "shared-learner"
+    old, new = home / "lg", home / "lg-0123456789"
+    old.mkdir(parents=True)
+    (old / "replay.json").write_text(json.dumps({"state_id": "abc"}), encoding="utf-8")
+    (old / "rewards.npy").write_bytes(b"rows")
+    lines: list[str] = []
+    # Saved with another state, or with none known: maybe another copy's league of the
+    # same name. Left where it is, and said.
+    for state_id in ("xyz", ""):
+        lines.clear()
+        assert not tool.take_over_replay_kept_by_name(old, new, state_id, lines.append)
+        assert old.is_dir() and not new.exists()
+        assert len(lines) == 1 and "may belong to another copy's league" in lines[0]
+    # Saved with the very state the learner goes on from: moved, and said.
+    lines.clear()
+    assert tool.take_over_replay_kept_by_name(old, new, "abc", lines.append)
+    assert not old.exists() and (new / "rewards.npy").read_bytes() == b"rows"
+    assert len(lines) == 1 and "was moved" in lines[0]
+    # Once the league's own folder is there, nothing is moved nor said.
+    old.mkdir()
+    (old / "replay.json").write_text(json.dumps({"state_id": "abc"}), encoding="utf-8")
+    lines.clear()
+    assert not tool.take_over_replay_kept_by_name(old, new, "abc", lines.append)
+    assert old.is_dir() and lines == []
+    # Only a learner in WSL ever kept one by name.
+    by_name = tool.replay_kept_by_name(Path("/mnt/c/p/runs/forever/lg"), None)
+    assert by_name == Path.home() / "tmrl-runs" / "shared-learner" / "lg"
+    assert tool.replay_kept_by_name(Path("/mnt/c/p/runs/forever/lg"), str(tmp_path)) is None
+    assert tool.replay_kept_by_name(tmp_path / "lg", None) is None
 
 
 # --------------------------------------------------------------------------------------

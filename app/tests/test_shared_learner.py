@@ -787,3 +787,31 @@ def test_a_league_can_have_scouting_cars(tmp_path: Path, monkeypatch: pytest.Mon
     # Never more scouts than cars that do not test.
     assert league.shared_learner is not None and league.shared_learner.scouts == 2
     assert league.shared_learner.testers == 2
+
+
+def test_a_long_finished_lap_reaches_the_learner_whole_and_kept_apart(tmp_path: Path) -> None:
+    # A car's spool holds a whole race: its decisions, its n-step tail and some to spare.
+    rows = shared_learner.race_spool_rows(300.0, 20.0, 3, OBS)
+    assert rows == 6_000 + 3 + shared_learner.SPOOL_SPARE_ROWS
+    assert shared_learner.race_spool_rows(60.0, 20.0, 3, OBS) == shared_learner.SPOOL_ROWS
+    # Never so many that a message comes near what the learner takes from a car.
+    huge = shared_learner.race_spool_rows(36_000.0, 20.0, 3, 189)
+    row_bytes = 8 * 189 + shared_learner.ROW_EXTRA_BYTES
+    assert huge * row_bytes <= shared_learner.MAX_CAR_MESSAGE_BYTES // 2 < (huge + 1) * row_bytes
+    # A test lap of 250 s that reached the finish (5,000 rows). With the old spool it was
+    # sent in the middle as plain rows, and nothing was left to tag as a finished lap.
+    lap = _rows(5_000)
+    old = RemoteLearnerLink(tmp_path, "lg-m01")  # no learner yet: what is sent waits
+    old.send(lap)
+    old.flush(finished=True, lap_ms=250_000)
+    assert [(count, tag) for count, _packed, tag in old._pending] == [
+        (5_000, shared_learner.TAG_ROWS)
+    ]
+    # Now it goes whole, at its end, as one finished lap with its time.
+    car = RemoteLearnerLink(tmp_path, "lg-m02", max_rows=rows)
+    car.send(lap)
+    assert len(car.spool) == 5_000 and not car._pending  # nothing sent mid-race
+    car.flush(finished=True, lap_ms=250_000)
+    [(count, packed, tag)] = car._pending
+    assert (count, tag) == (5_000, shared_learner.TAG_FINISHED)
+    assert shared_learner.chunk_lap_ms(packed) == 250_000

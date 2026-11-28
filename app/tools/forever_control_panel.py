@@ -62,6 +62,7 @@ from tmrl_speedrun.algorithms.ppo import SETTINGS_FILE as PPO_LEAGUE_SETTINGS_FI
 from tmrl_speedrun.forever_files import replace_file
 from tmrl_speedrun.forever_league import BOARD_RECORD_FILE as LEAGUE_BEST_FILE
 from tmrl_speedrun.forever_league import (
+    EXIT_INTERRUPTED,
     SHARED_LEARNER_CONFIG,
     read_league_spec,
     read_member_record,
@@ -2469,6 +2470,30 @@ def check_iqn_choices(settings: PanelSettings) -> None:
             f"'{FRESH_SOURCE_LABEL}' to start from on the Settings tab, or set Learning method "
             f"to {other}"
         )
+    if source and not settings.new_run_fresh:
+        # The same method, but a network made otherwise (another action set or size, from a
+        # settings file of its own): the trainer refuses it too (iqn_continuation_refusal).
+        differences = iqn_network_differences(source, CONFIGS_DIR / IQN_SETTINGS_CONFIGS[method])
+        if differences:
+            raise ValueError(
+                f"the {name} network of '{source}' was made with other settings than a new "
+                f"{name} league gets ({'; '.join(differences)}), so it cannot be continued; "
+                f"choose '{FRESH_SOURCE_LABEL}' to start from on the Settings tab"
+            )
+
+
+def iqn_network_differences(source: str, config: Path) -> list[str]:
+    """How a new IQN league made from ``config`` would build or read league ``source``'s
+    network otherwise (``iqn.network_differences``); empty when it can continue it, and when
+    either file cannot be read (the trainer then says why)."""
+
+    try:
+        from tmrl_speedrun.algorithms.iqn import load_settings_file, network_differences
+
+        theirs = load_settings_file(RUNS_ROOT / source / IQN_LEAGUE_SETTINGS_FILE)
+        return network_differences(theirs, load_settings_file(config))
+    except Exception:  # an unreadable file must not break the panel
+        return []
 
 
 def check_actor_critic_choices(settings: PanelSettings, method: str) -> None:
@@ -8707,6 +8732,13 @@ class ControlPanel:
             what = "Training" if self.child_kind == "train" else "Champion play"
             if self.child_exit == 0:
                 self._append_log(f"{what} finished.")
+            elif self.child_kind == "train" and self.child_exit == EXIT_INTERRUPTED:
+                # Too little disk space, or a frozen learner it ended (train_forever.py).
+                self._append_log(
+                    f"{what} stopped early, to be carried on: the log above says why. Start it "
+                    "again to go on from where it was saved.",
+                    error=True,
+                )
             else:
                 self._append_log(f"{what} exited with code {self.child_exit}.", error=True)
             self.stop_requested_at = None

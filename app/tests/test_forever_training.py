@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import importlib.util
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -1210,6 +1211,47 @@ def test_a_car_with_a_shared_learner_only_drives(
         server.close()
 
 
+class _KeptRemote:
+    """Stands in for a car's link to its shared learner and keeps what it is given."""
+
+    def __init__(self) -> None:
+        self.rows: list[Any] = []
+        self.flushes: list[tuple[bool, int | None]] = []
+
+    def send(self, rows: Any) -> None:
+        self.rows += list(rows)
+
+    def flush(self, *, finished: bool = False, lap_ms: int | None = None) -> bool:
+        self.flushes.append((finished, lap_ms))
+        return True
+
+
+def test_only_a_test_lap_from_the_real_start_is_sent_to_the_shared_learner(
+    forever_config: Any, project_config: Any, tmp_path: Path
+) -> None:
+    trainer = _seed(forever_config, tmp_path)
+    remote = _KeptRemote()
+    trainer.remote = remote  # type: ignore[assignment]
+    game = RepeatableGame(project_config, {})  # every lap 55.000 s from its own start
+    reset = game.reset(perform_restart=False, timeout_s=1.0)
+    trainer._identity = (reset.frame.session_id, reset.frame.map_uid_fingerprint)
+    driver = forever._ActorDriver(trainer.learner.actor)
+
+    # Start variant 0 is the race's real start: the finished lap goes to the learner.
+    lap, reset = trainer._drive_lap(game, reset, driver, "candidate", lambda: False, variant=0)
+    assert lap == forever.LapResult("candidate", "finish", STEPS_PER_LAP, 55_000)
+    assert game.delays == []
+    assert len(remote.rows) == STEPS_PER_LAP and remote.flushes == [(True, 55_000)]
+
+    # Start variant 3 lets go of the controls for three ticks first. The lap is driven and
+    # timed from its own start as before, but none of it goes into training, whatever the
+    # league's method.
+    lap, reset = trainer._drive_lap(game, reset, driver, "champion", lambda: False, variant=3)
+    assert lap == forever.LapResult("champion", "finish", STEPS_PER_LAP, 55_000)
+    assert game.delays == [3]
+    assert len(remote.rows) == STEPS_PER_LAP and remote.flushes == [(True, 55_000)]
+
+
 def test_training_laps_can_begin_with_pedals_picked_at_random(
     forever_config: Any, project_config: Any, tmp_path: Path
 ) -> None:
@@ -1654,8 +1696,10 @@ def test_each_test_offers_the_driver_fastest_from_the_real_start(
     assert spy.offers == [(53_900.0, "candidate", True), (53_800.0, "candidate", True)]
     record = spy.read()
     assert record is not None
+    # Kept under the record's own protocol: one lap from the standard start, whatever the
+    # laps per side of the champion's tests.
     assert (record["member"], record["time_ms"], record["protocol"], record["sequence"]) == (
-        "with", 53_800.0, "start_variants_v1x2", 2,
+        "with", 53_800.0, forever.RECORD_PROTOCOL, 2,
     )  # fmt: skip
     assert (record["driver"], record["start_variant"]) == ("candidate", 0)
     assert record["time_semantics"] == forever.TIME_SEMANTICS
@@ -1728,3 +1772,157 @@ def test_the_champion_is_offered_too_and_only_repeatable_laps_count(
     )
     assert any("could not keep the fastest driver from the real start" in line for line in lines)
     assert broken.counters.eval_blocks == 1 and broken.champion_record["time_ms"] == 53_850.0
+
+
+def test_a_record_kept_under_the_first_protocol_is_not_replaced_by_a_slower_lap(
+    forever_config: Any, project_config: Any, tmp_path: Path
+) -> None:
+    # The record's protocol leaves out the laps per side; a record kept before under the
+    # champion board's "start_variants_v1x<n>" counts as the same.
+    assert forever.same_record_protocol("start_variants_v1x8", forever.RECORD_PROTOCOL)
+    assert forever.same_record_protocol(forever.RECORD_PROTOCOL, forever.RECORD_PROTOCOL)
+    assert not forever.same_record_protocol("start_variants_v1x", forever.RECORD_PROTOCOL)
+    assert not forever.same_record_protocol(
+        "start_variants_v1x8", forever.RECORD_PROTOCOL + "_nf300000"
+    )
+    assert not forever.same_record_protocol("single_start_v1", forever.RECORD_PROTOCOL)
+    spy = RecordSpy(tmp_path / "old-records")
+    spy.board.offer(
+        member="before", time_ms=53_850.0, actor_payload={"actor": {}},
+        protocol="start_variants_v1x8", details={"driver": "candidate"},
+    )  # fmt: skip
+    trainer = _record_member(forever_config, tmp_path, "old", spy)
+    trainer.run(
+        _record_game(project_config), stop_requested=lambda: trainer.counters.eval_blocks >= 3
+    )
+    # 53,900 (test 1) is slower than the record and is not offered; 53,800 (test 3) is
+    # faster and takes its place, now under the record's own protocol.
+    assert spy.offers == [(53_800.0, "candidate", True)]
+    record = spy.read()
+    assert record is not None and (record["time_ms"], record["protocol"]) == (
+        53_800.0, forever.RECORD_PROTOCOL,
+    )  # fmt: skip
+
+
+def test_a_long_maps_run_scores_a_lap_that_does_not_finish_as_its_race_limit(
+    forever_config: Any, tmp_path: Path
+) -> None:
+    assert forever.nonfinish_score_ms(60.0) == forever.nonfinish_score_ms(120.0) == 120_000
+    assert forever.nonfinish_score_ms(300.0) == 300_000
+    assert forever.nonfinish_score_ms(float("nan")) == 120_000
+    assert forever.nonfinish_protocol(120_000) == ""
+    assert forever.nonfinish_protocol(300_000) == "_nf300000"
+    assert forever.run_nonfinish_score_ms(None) == forever.run_nonfinish_score_ms({}) == 120_000
+    assert forever.run_nonfinish_score_ms({"nonfinish_score_ms": 300_000}) == 300_000
+    for odd in (True, "300000", float("inf"), 5_000):
+        assert forever.run_nonfinish_score_ms({"nonfinish_score_ms": odd}) == 120_000, odd
+    # Every run so far keeps 120 s, and says so in its status.
+    for folder in ("usual", "long"):
+        (tmp_path / folder).mkdir()
+    usual = _seed(forever_config, tmp_path / "usual")
+    assert usual.nonfinish_ms == 120_000
+    usual._write_status(running=False)
+    status = json.loads((tmp_path / "usual" / "run" / forever.STATUS_FILE).read_text("utf-8"))
+    assert status["nonfinish_score_ms"] == 120_000
+    # A map whose races may last 300 s: laps of 150 s against a driver that crashes. Scored
+    # as 120 s, the crash ranked ahead of every finish, and the finishing driver lost.
+    long_config = dataclasses.replace(
+        forever_config, episode=dataclasses.replace(forever_config.episode, timeout_s=300.0)
+    )
+    trainer = _seed(long_config, tmp_path / "long")
+    assert trainer.nonfinish_ms == 300_000
+    finishes = [forever.LapResult("candidate", "finish", 1, 150_000, trainer.nonfinish_ms)] * 2
+    crashes = [forever.LapResult("champion", "stuck", 1, None, trainer.nonfinish_ms)] * 2
+    assert crashes[0].score_ms == 300_000 > finishes[0].score_ms
+    assert trainer.decide(finishes, crashes, confirmation=None) == "confirm"
+    assert trainer.decide(crashes, finishes, confirmation=None) == "rollback"
+    old = [forever.LapResult("champion", "stuck", 1, None)] * 2  # the fixed 120 s
+    assert trainer.decide(finishes, old, confirmation=None) != "confirm"
+    trainer._write_status(running=False)
+    status = json.loads((tmp_path / "long" / "run" / forever.STATUS_FILE).read_text("utf-8"))
+    assert status["nonfinish_score_ms"] == 300_000
+
+
+def test_a_cars_replay_is_kept_with_the_maps_kill_blocks(
+    forever_config: Any, tmp_path: Path
+) -> None:
+    from tmrl_speedrun.kill_blocks import KillBlock
+
+    first = KillBlock("Block 1", (500.0, 10.0, 700.0), 10.0, 10.0, 8.0)
+    moved = KillBlock("Block 1", (560.0, 10.0, 700.0), 10.0, 10.0, 8.0)
+    source = tmp_path / "source.pt"
+    sha = _write_source(forever_config, source)
+    lines: list[str] = []
+
+    def open_run(blocks: Any, **values: Any) -> forever.ForeverTrainer:
+        return forever.ForeverTrainer.open(
+            forever_config,
+            _settings(tmp_path / "run"),
+            source_path=source,
+            expected_source_sha256=sha,
+            log=lines.append,
+            kill_blocks=blocks,
+            **values,
+        )
+
+    # A source package whose replay names no blocks, on a map with a block: nothing shows
+    # the block was there when it was driven, so its replay is left out.
+    trainer = open_run((first,))
+    assert trainer.replay.size == 0
+    assert any("the source's replay (64 rows)" in line.lower() for line in lines)
+    # This run's own replay is saved with the blocks, and taken back under the same ones.
+    rng = np.random.default_rng(3)
+    for _ in range(40):
+        trainer.replay.add(
+            rng.normal(size=OBS_DIM).astype(np.float32), (0.0, 1.0, 0.0), 0.5,
+            rng.normal(size=OBS_DIM).astype(np.float32), False, False, _components(0.5),
+            n_steps=5,
+        )  # fmt: skip
+    trainer.save(include_replay=True)
+    saved = torch.load(tmp_path / "run" / forever.REPLAY_FILE, weights_only=False)
+    assert saved[forever.REPLAY_BLOCKS_KEY] == [first.to_json()]
+    lines.clear()
+    assert open_run((first,)).replay.size == 40 and lines[-1].startswith("Resumed run")
+    # A block moved, or taken away: left out, with one line that says why.
+    for blocks in ((moved,), ()):
+        lines.clear()
+        assert open_run(blocks).replay.size == 0
+        assert sum("kill blocks changed since the saved replay" in line for line in lines) == 1
+    # A run that does not know the blocks (the live game) takes it, as before.
+    assert open_run(None).replay.size == 40
+    # A replay saved before blocks were kept with it: taken back only if it was written
+    # after the track's record (which holds the blocks) last was.
+    del saved[forever.REPLAY_BLOCKS_KEY]
+    torch.save(saved, tmp_path / "run" / forever.REPLAY_FILE)
+    record = tmp_path / "track.json"
+    record.write_text("{}", encoding="utf-8")
+    os.utime(record, (1_000_000_000, 1_000_000_000))
+    assert open_run((first,), track_record=record).replay.size == 40
+    os.utime(record, None)  # written after the replay
+    os.utime(tmp_path / "run" / forever.REPLAY_FILE, (1_000_000_000, 1_000_000_000))
+    assert open_run((first,), track_record=record).replay.size == 0
+    assert open_run(()).replay.size == 40  # a map with no blocks: nothing to check
+
+
+def test_a_source_replay_named_with_the_same_blocks_is_reused(
+    forever_config: Any, tmp_path: Path
+) -> None:
+    from tmrl_speedrun.kill_blocks import KillBlock
+
+    block = KillBlock("Block 1", (500.0, 10.0, 700.0), 10.0, 10.0, 8.0)
+    source = tmp_path / "source.pt"
+    _write_source(forever_config, source)
+    payload = torch.load(source, weights_only=False)
+    payload["replay"][forever.REPLAY_BLOCKS_KEY] = [block.to_json()]
+    torch.save(payload, source)
+    lines: list[str] = []
+    trainer = forever.ForeverTrainer.open(
+        forever_config,
+        _settings(tmp_path / "run"),
+        source_path=source,
+        expected_source_sha256=forever.sha256_file(source),
+        log=lines.append,
+        kill_blocks=(block,),
+    )
+    assert trainer.replay.size == 64
+    assert any("Reused 64 replay rows" in line for line in lines)

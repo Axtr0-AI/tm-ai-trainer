@@ -30,7 +30,7 @@ import os
 import random
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,6 +48,12 @@ from tmrl_speedrun.forever_files import (
     STATUS_BUSY_TIMEOUT_S,
     atomic_json,
     replace_file,
+)
+from tmrl_speedrun.kill_blocks import (
+    KillBlock,
+    KillBlockError,
+    kill_blocks_from_json,
+    laps_still_allowed,
 )
 from tmrl_speedrun.replay import ReplayBuffer
 from tmrl_speedrun.reward import REWARD_COMPONENTS
@@ -77,12 +83,18 @@ STATE_FILE = "trainer-state.pt"
 CHAMPION_UNTIMED_FILE = "champion-untimed"
 STATE_BACKUP_FILE = "trainer-state.bak.pt"
 REPLAY_FILE = "replay.pt"
+# Where a saved replay names the kill blocks its races ended under (``replay_blocks_verdict``).
+REPLAY_BLOCKS_KEY = "kill_blocks"
 CHAMPION_ACTOR_FILE = "champion-actor.pt"
 STATUS_FILE = "status.json"
 EVENTS_FILE = "events.jsonl"
 STOP_FILE = "STOP"
 SESSION_LIMITS_FILE = "session-limits.json"
 RUN_FILE = "run.json"  # which config file a run was created with
+# The score of a test lap that does not finish, in a run whose races are limited to two
+# minutes or less (every lap-made track up to now, and the first no-lap tracks). A run with
+# longer races scores such a lap as its race limit (``nonfinish_score_ms``), so that it is
+# never better than a finished lap; status.json says which ("nonfinish_score_ms").
 NONFINISH_SCORE_MS = 120_000
 MAX_UPDATE_BACKLOG = 200
 TIME_SEMANTICS = "first_current_generation_terminal_race_timer_not_official_pb_v1"
@@ -91,6 +103,11 @@ BACKWARD_EXIT_PENALTY = "reward_stuck_on_sustained_backward_v1"
 # decision (``_drive_lap``); variant 0 waits none: the unchanged, real start of the race
 # (a gym refuses a delay of 0 ticks as "the standard start").
 STANDARD_START_VARIANT = 0
+# The record board's test protocol (``LeagueLink.record_protocol``). Its records were first
+# kept under the champion board's "start_variants_v1x<laps per side>", though a record is one
+# lap from the standard start whatever the laps per side: such a record counts as this one.
+RECORD_PROTOCOL = "standard_start_v1"
+LEGACY_RECORD_PROTOCOL_PREFIX = "start_variants_v1x"
 
 
 class ForeverTrainingError(RuntimeError):
@@ -154,6 +171,9 @@ class LeagueLink:
     # Set: after each test the faster of the two drivers' laps from the standard start is
     # offered here, with that driver's weights (see ``FileRecordBoard``).
     record_board: RecordBoard | None = None
+    # How the record board's times are measured: one finished lap from the standard start,
+    # whatever the number of starts a champion's time is averaged over (``_offer_record``).
+    record_protocol: str = RECORD_PROTOCOL
 
 
 class LiveEnvironment(Protocol):
@@ -344,6 +364,8 @@ class LapResult:
     reason: str
     steps: int
     finish_time_ms: int | None
+    # What the lap scores if it does not finish: its run's (``nonfinish_score_ms``).
+    nonfinish_ms: int = NONFINISH_SCORE_MS
 
     @property
     def finished(self) -> bool:
@@ -351,7 +373,7 @@ class LapResult:
 
     @property
     def score_ms(self) -> int:
-        return self.finish_time_ms if self.finish_time_ms is not None else NONFINISH_SCORE_MS
+        return self.finish_time_ms if self.finish_time_ms is not None else self.nonfinish_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,6 +780,111 @@ def _mean(values: list[int]) -> float:
     return sum(values) / len(values)
 
 
+def nonfinish_score_ms(race_limit_s: float) -> int:
+    """The score of a test lap that does not finish, in a run whose races are limited to
+    ``race_limit_s`` (its config's episode timeout): ``NONFINISH_SCORE_MS``, or the limit
+    itself where races may last longer. A finished lap is then never scored worse than one
+    that does not finish, however long the map's laps are."""
+
+    limit = float(race_limit_s)
+    if not math.isfinite(limit) or limit <= 0:
+        return NONFINISH_SCORE_MS
+    return max(NONFINISH_SCORE_MS, math.ceil(limit * 1000))
+
+
+def run_nonfinish_score_ms(status: Any) -> int:
+    """A run's non-finish score as its status.json says, or ``NONFINISH_SCORE_MS`` for a
+    run that wrote none (every run from before it was written: all scored it so)."""
+
+    value = status.get("nonfinish_score_ms") if isinstance(status, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return NONFINISH_SCORE_MS
+    return max(NONFINISH_SCORE_MS, int(value))
+
+
+def nonfinish_protocol(score_ms: int) -> str:
+    """What a champion's or a record's test protocol adds for a run whose non-finish score
+    is not the usual one: a time scored that way is never compared as if it were the same.
+    Nothing for the usual one, so every protocol string from before stays as it was."""
+
+    return "" if int(score_ms) == NONFINISH_SCORE_MS else f"_nf{int(score_ms)}"
+
+
+def replay_blocks_verdict(
+    saved: Any,
+    kill_blocks: Sequence[KillBlock] | None,
+    *,
+    what: str,
+    saved_file: Path | None = None,
+    track_record: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Whether a saved replay (``what``, in words) may be learned from under the map's kill
+    blocks as they are now, and a line to log, if any: the shared learner's rule
+    (``SharedLearner._replay_blocks_allow``).
+
+    A replay that names its blocks is taken only under the same boxes, both ways: each
+    block now was there then, and each block then is there now (a block taken away counts
+    too: the replay holds races that ended in it). One saved before blocks were named with
+    it, on a map that has blocks now, is taken only if it was written after the track's
+    record (``track_record``, which holds the blocks) last was, so the blocks have not
+    changed since; a replay inside a package (no ``saved_file`` of its own) cannot show
+    that, and is left out. ``kill_blocks`` ``None``: not known here, taken as before."""
+
+    if kill_blocks is None or not isinstance(saved, dict):
+        return True, None
+    rows = saved.get("size")
+    counted = f" ({rows:,} rows)" if isinstance(rows, int) and not isinstance(rows, bool) else ""
+    if REPLAY_BLOCKS_KEY in saved:
+        try:
+            recorded: tuple[KillBlock, ...] | None = kill_blocks_from_json(saved[REPLAY_BLOCKS_KEY])
+        except KillBlockError:
+            recorded = None
+        if (
+            recorded is not None
+            and laps_still_allowed(recorded, kill_blocks)
+            and laps_still_allowed(kill_blocks, recorded)
+        ):
+            return True, None
+        return False, (
+            f"The map's kill blocks changed since {what}{counted} was written: it is left "
+            "out, as its races ended under the old blocks. This run learns from an empty "
+            "replay, filled under the blocks as they are now."
+        )
+    if not kill_blocks:
+        return True, None
+    newer = False
+    if saved_file is not None and track_record is not None:
+        try:
+            newer = saved_file.stat().st_mtime > track_record.stat().st_mtime
+        except OSError:
+            newer = False
+    if newer:
+        return True, (
+            f"{what[0].upper()}{what[1:]}{counted} was saved before the map's kill blocks were "
+            "saved with it, but after the track's record was last written, so they have not "
+            "changed since: it is taken back, and its next save names them."
+        )
+    return False, (
+        f"{what[0].upper()}{what[1:]}{counted} was saved before the map's kill blocks were "
+        "saved with it, and nothing shows they have not changed since (the track's record "
+        "was written later, or cannot be compared): it is left out. This run learns from an "
+        "empty replay, filled under the blocks as they are now."
+    )
+
+
+def same_record_protocol(recorded: Any, wanted: str) -> bool:
+    """Whether a record kept under ``recorded`` was measured as ``wanted`` measures. A
+    record of the first kind ("start_variants_v1x<n>", of a run with the usual non-finish
+    score) is one finished lap from the standard start, as ``RECORD_PROTOCOL``'s are."""
+
+    if recorded == wanted:
+        return True
+    if wanted != RECORD_PROTOCOL or not isinstance(recorded, str):
+        return False
+    laps = recorded.removeprefix(LEGACY_RECORD_PROTOCOL_PREFIX)
+    return laps != recorded and laps.isdigit()
+
+
 def _json_safe(value: Any) -> Any:
     """Replace non-finite floats so status/event records stay strict JSON."""
 
@@ -799,12 +926,17 @@ class ForeverTrainer:
         counters: ForeverCounters,
         source: dict[str, Any],
         log: Callable[[str], None] = print,
+        kill_blocks: Sequence[KillBlock] | None = None,
     ) -> None:
         self.config = _cpu_config(config)
         _require_supported(self.config)
         self.settings = settings
         self.learner = learner
         self.replay = replay
+        # The map's kill blocks as this run drives under them; saved with the replay, so
+        # that a replay driven under other blocks is never learned from again (``None``:
+        # not known here, as for a live-game run, and nothing is saved or checked).
+        self.kill_blocks = None if kill_blocks is None else tuple(kill_blocks)
         self.champion_state = champion_state
         self.champion_record = champion_record
         self._champion_untimed = False  # an old champion time was just dropped
@@ -814,6 +946,9 @@ class ForeverTrainer:
         self.root = settings.run_root
         self.root.mkdir(parents=True, exist_ok=True)
         self.fingerprint = config_fingerprint(self.config)
+        # A test lap that does not finish scores this run's race limit, at least 120 s; it
+        # is part of the config, so it never changes within a run.
+        self.nonfinish_ms = nonfinish_score_ms(self.config.episode.timeout_s)
         self.last_metrics: SACMetrics | None = None
         self.last_eval: dict[str, Any] | None = None
         self.recent_training_finishes: deque[int] = deque(maxlen=20)
@@ -874,6 +1009,8 @@ class ForeverTrainer:
         iqn: Any | None = None,
         log: Callable[[str], None] = print,
         ppo: Any | None = None,
+        kill_blocks: Sequence[KillBlock] | None = None,
+        track_record: Path | None = None,
     ) -> ForeverTrainer:
         """Resume the run in ``settings.run_root``, or seed a new one from the source, or
         (``fresh``) start a new one from an untrained learner. ``extra_observation_dim``
@@ -881,12 +1018,23 @@ class ForeverTrainer:
         ``network`` is the run's recorded network (networks.py). ``iqn`` (IQN settings)
         makes the car's driver an IQN one (algorithms/iqn.py); such a car only drives for
         its league's shared learner, so it always starts fresh. ``ppo`` (PPO settings) does
-        the same for a PPO driver (algorithms/ppo.py)."""
+        the same for a PPO driver (algorithms/ppo.py). ``kill_blocks`` are the map's blocks
+        now, and ``track_record`` the track's record file that holds them: a saved or a
+        source's replay driven under other blocks is left out (``replay_blocks_verdict``)."""
 
         state_path = settings.run_root / STATE_FILE
         backup_path = settings.run_root / STATE_BACKUP_FILE
         if state_path.exists() or backup_path.exists():
-            return cls.resume(config, settings, network=network, iqn=iqn, log=log, ppo=ppo)
+            return cls.resume(
+                config,
+                settings,
+                network=network,
+                iqn=iqn,
+                log=log,
+                ppo=ppo,
+                kill_blocks=kill_blocks,
+                track_record=track_record,
+            )
         if fresh:
             return cls.seed_fresh(
                 config,
@@ -896,6 +1044,7 @@ class ForeverTrainer:
                 iqn=iqn,
                 ppo=ppo,
                 log=log,
+                kill_blocks=kill_blocks,
             )
         if iqn is not None:
             raise ForeverTrainingError(
@@ -915,6 +1064,7 @@ class ForeverTrainer:
             alpha_multiplier=alpha_multiplier,
             network=network,
             log=log,
+            kill_blocks=kill_blocks,
         )
 
     @classmethod
@@ -928,14 +1078,16 @@ class ForeverTrainer:
         alpha_multiplier: float = 1.0,
         network: str | None = None,
         log: Callable[[str], None] = print,
+        kill_blocks: Sequence[KillBlock] | None = None,
     ) -> ForeverTrainer:
         """Copy the source actor and critics, re-fit the critics, and save the first state.
 
         Optimizers start fresh because the discount and temperature objective may differ from
         the source. The source's replay is reused when compatible so the critics can adapt
-        before the car moves. The actor stays frozen for the configured guard window.
-        ``alpha_multiplier`` scales the source's entropy temperature, which a fixed-source
-        config then keeps for the whole run.
+        before the car moves, and when it was driven under the map's kill blocks as they are
+        now (``replay_blocks_verdict``). The actor stays frozen for the configured guard
+        window. ``alpha_multiplier`` scales the source's entropy temperature, which a
+        fixed-source config then keeps for the whole run.
         """
 
         torch = _torch()
@@ -972,7 +1124,12 @@ class ForeverTrainer:
             learner.log_alpha.add_(math.log(alpha_multiplier))
         replay = _new_replay(config, observation_dim)
         source_replay = payload.get("replay")
-        if isinstance(source_replay, dict):
+        allowed, said = replay_blocks_verdict(
+            source_replay, kill_blocks, what="the source's replay"
+        )
+        if said is not None:
+            log(said)
+        if isinstance(source_replay, dict) and allowed:
             try:
                 replay.load_state_dict(source_replay)
                 log(f"Reused {replay.size} replay rows from the source checkpoint.")
@@ -1058,6 +1215,7 @@ class ForeverTrainer:
             counters=ForeverCounters(),
             source=source,
             log=log,
+            kill_blocks=kill_blocks,
         )
         trainer.critic_warmup_left = warmup_online
         trainer.save(include_replay=True)
@@ -1079,6 +1237,7 @@ class ForeverTrainer:
         iqn: Any | None = None,
         log: Callable[[str], None] = print,
         ppo: Any | None = None,
+        kill_blocks: Sequence[KillBlock] | None = None,
     ) -> ForeverTrainer:
         """Start a run from an untrained learner and an empty replay.
 
@@ -1118,6 +1277,7 @@ class ForeverTrainer:
             counters=ForeverCounters(),
             source={"path": None, "fresh": True, "seeded_at_utc": _now_utc()},
             log=log,
+            kill_blocks=kill_blocks,
         )
         trainer.save(include_replay=True)
         trainer._save_champion_actor()
@@ -1138,6 +1298,8 @@ class ForeverTrainer:
         iqn: Any | None = None,
         log: Callable[[str], None] = print,
         ppo: Any | None = None,
+        kill_blocks: Sequence[KillBlock] | None = None,
+        track_record: Path | None = None,
     ) -> ForeverTrainer:
         _torch()  # PyTorch has to be installed before a state is read
         config = _cpu_config(config)
@@ -1188,7 +1350,21 @@ class ForeverTrainer:
         replay_path = settings.run_root / REPLAY_FILE
         if replay_path.exists():
             try:
-                replay.load_state_dict(load_state(replay_path))
+                saved_replay = load_state(replay_path)
+                # Not a replay whose races ended under other kill blocks than the map's now
+                # (the league's note that the blocks changed clears only the champion's time).
+                allowed, said = replay_blocks_verdict(
+                    saved_replay,
+                    kill_blocks,
+                    what="the saved replay",
+                    saved_file=replay_path,
+                    track_record=track_record,
+                )
+                if said is not None:
+                    log(said)
+                if allowed:
+                    replay.load_state_dict(saved_replay)
+                del saved_replay
             except (OSError, RuntimeError, EOFError, ValueError) as exc:
                 replay = _new_replay(config, observation_dim)
                 log(f"Saved replay is unreadable ({exc}); continuing with empty replay.")
@@ -1203,6 +1379,7 @@ class ForeverTrainer:
             counters=counters,
             source=state["source"],
             log=log,
+            kill_blocks=kill_blocks,
         )
         trainer.recent_training_finishes.extend(state.get("recent_training_finishes", []))
         trainer.last_eval = state.get("last_eval")
@@ -1287,7 +1464,12 @@ class ForeverTrainer:
             # The rows go to the file straight from the replay's memory (``file_state``):
             # pickled as arrays they needed about six times the replay in extra memory, too
             # much when every car of a CPU league saves at the same moment.
-            _atomic_torch_save(self.root / REPLAY_FILE, self.replay.file_state())
+            saved = self.replay.file_state()
+            if self.kill_blocks is not None:
+                # The blocks its races ended under (``replay_blocks_verdict``); a package of
+                # this run's champion carries them along (tools/package_forever_source.py).
+                saved[REPLAY_BLOCKS_KEY] = [block.to_json() for block in self.kill_blocks]
+            _atomic_torch_save(self.root / REPLAY_FILE, saved)
 
     def _champion_actor_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1887,16 +2069,22 @@ class ForeverTrainer:
         """Drive one deterministic lap. Start variant ``n`` waits ``n`` ticks before the
         first decision where the environment can (a gym); the lap is timed from there."""
 
+        delayed = False
         delay_ms = 0
         if variant and _start_variants_supported(environment):
             reset = environment.delay_start(variant)  # type: ignore[attr-defined]
             delay_ms = variant * int(environment.tick_ms)  # type: ignore[attr-defined]
+            delayed = True
         observation = reset.observation
         steps = 0
-        # With a shared learner, a test lap that reaches the finish is sent to it like a
-        # training lap that does: while finishes are rare, each one is worth learning from.
+        # With a shared learner, a test lap from the real start that reaches the finish is
+        # sent to it like a training lap that does: while finishes are rare, each one is
+        # worth learning from. A lap from a later start is not sent, whatever the league's
+        # method: its first ticks were driven with the controls let go, which the driver
+        # never chose, and no input forced on a car goes into training. Such a lap is only
+        # timed, as every test lap is.
         window: NStepWindow | None = None
-        if self.remote is not None:
+        if self.remote is not None and not delayed:
             window = NStepWindow(
                 n_step=self.config.algorithm.n_step,
                 gamma=self.config.algorithm.gamma,
@@ -1946,7 +2134,10 @@ class ForeverTrainer:
                 if finish_ms is not None and self.remote is not None and rows:
                     self.remote.send(rows)
                     self.remote.flush(finished=True, lap_ms=finish_ms)
-                return LapResult(role, str(result.reason), steps, finish_ms), next_reset
+                return (
+                    LapResult(role, str(result.reason), steps, finish_ms, self.nonfinish_ms),
+                    next_reset,
+                )
 
     def _eval_block(
         self,
@@ -2080,7 +2271,16 @@ class ForeverTrainer:
         )
         # Publish before logging the test, so the league's board is never behind a test.
         self._league_sync(promoted=evidence["decision"] == "promote")
-        self._event("evaluation", **evidence)
+        self._event(
+            "evaluation",
+            **evidence,
+            # Where it is not the usual 120 s, what a lap that did not finish was scored.
+            **(
+                {}
+                if self.nonfinish_ms == NONFINISH_SCORE_MS
+                else {"nonfinish_score_ms": self.nonfinish_ms}
+            ),
+        )
         self.save(include_replay=False)
         self.status_note = "training"
         self._write_status(running=True)
@@ -2198,7 +2398,7 @@ class ForeverTrainer:
         if self.remote is not None:
             return  # every car already drives the one shared learner's driver
         # A champion that cannot finish every test lap yet is behind any that can.
-        own_score = float(NONFINISH_SCORE_MS) if own is None else own
+        own_score = float(self.nonfinish_ms) if own is None else own
         if best > own_score - league.adopt_margin_ms:
             return
         state, loaded = league.board.load()
@@ -2249,11 +2449,13 @@ class ForeverTrainer:
             best = None if current is None else current.get("time_ms")
             if (
                 current is not None
-                and current.get("protocol") == league.protocol
+                and same_record_protocol(current.get("protocol"), league.record_protocol)
                 and isinstance(best, (int, float))
                 and best <= time_ms
             ):
-                return  # not faster: no need to copy the weights
+                # Not faster: no need to copy the weights. (A record of the first kind is
+                # not replaced by a slower lap only because the board now names it apart.)
+                return
             details = {
                 "driver": role,
                 "training_episode": self.counters.training_episodes,
@@ -2263,7 +2465,7 @@ class ForeverTrainer:
                 member=league.member,
                 time_ms=float(time_ms),
                 actor_payload=self._actor_payload(actor.state_dict(), details),
-                protocol=league.protocol,
+                protocol=league.record_protocol,
                 details=details,
             )
         except Exception as exc:  # an extra file must never stop the training
@@ -2368,6 +2570,9 @@ class ForeverTrainer:
             "last_metrics": self._metrics_record(),
             "champion": self.champion_record,
             "champion_mean_ms": self.champion_mean_ms(),
+            # What a test lap that does not finish scores in this run: a mean at or above
+            # it holds such a lap (``run_nonfinish_score_ms`` reads it, 120 s if missing).
+            "nonfinish_score_ms": self.nonfinish_ms,
             "last_evaluation": self.last_eval,
             "eval_every_episodes": self.settings.eval_every_episodes,
             "session": {

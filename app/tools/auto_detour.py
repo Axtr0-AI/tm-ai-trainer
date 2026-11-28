@@ -17,7 +17,8 @@ keeps the copy's driver only if it is the faster one on the track as it was.
    the league's own track (no box). It has to be faster by more than the comparison's own
    doubt and by ``--min-gain`` seconds.
 4. Kept: the league's saved learner is put aside (``learner-state.before-block-<n>.pt``, its
-   save before beside it) and the trial's takes its place; the league's saved replay is
+   save before beside it) and the trial's takes its place, driving the very champion that
+   was timed (``with_timed_driver``); the league's saved replay is
    cleared, as for every league that begins from another one's learner. The league then
    trains on, on its own track: the box moved the driver and is not needed after that. Not
    kept: nothing about the league changes.
@@ -62,7 +63,15 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from tmrl_speedrun import detour  # noqa: E402
 from tmrl_speedrun.forever_files import replace_file  # noqa: E402
-from tmrl_speedrun.forever_league import LeagueSpec, read_league_spec  # noqa: E402
+from tmrl_speedrun.forever_league import (  # noqa: E402
+    SESSION_FAILED,
+    SESSION_INTERRUPTED,
+    LeagueError,
+    LeagueSpec,
+    default_members,
+    read_league_spec,
+    session_state_of,
+)
 from tmrl_speedrun.forever_training import RUN_FILE  # noqa: E402
 from tmrl_speedrun.shared_learner import (  # noqa: E402
     LEARNER_STATE_BACKUP_FILE,
@@ -78,6 +87,7 @@ from tmrl_speedrun.tracks import (  # noqa: E402
 )
 from tmrl_speedrun.trail import is_explore  # noqa: E402
 from tmrl_speedrun.weight_noise import sizes_text  # noqa: E402
+from tmrl_speedrun.wsl_replay_cache import wsl_replay_folder  # noqa: E402
 
 RUNS_ROOT = PROJECT_ROOT / "runs" / "forever"
 TRACKS_ROOT = PROJECT_ROOT / "tracks"
@@ -127,6 +137,13 @@ TRIAL_ARGUMENTS = [
 POLL_S = 10.0
 # A learner writes its status every half minute; this long without it is a frozen learner.
 FROZEN_MINUTES = 4.0
+# A trial asked to stop is asked again this often until it has ended: a stop written before
+# its session had begun is lost, as a session clears its stop file when it begins.
+ASK_AGAIN_S = 60.0
+# A trial asked to stop is given the time the trainer gives its learner to stop and save
+# (``stop_grace_s``) and its cars this much more; one still there after that is ended as a
+# frozen one is.
+CARS_STOP_MINUTES = 5.0
 # With a time limit for the whole step (``--max-minutes``): what a trial's start, its end and
 # the timing of its driver take besides its training. A trial is cut to fit what is left
 # after this, and none begins with less left than ``--finish-within-minutes``.
@@ -191,8 +208,9 @@ def already_tried(run: str, run_root: Path | None = None) -> bool:
 
 
 def trial_name(run: str, number: int) -> str:
-    """A trial league's name. Leagues are told apart by name alone where the learner keeps
-    its replay, so the league's own name is part of it."""
+    """A trial league's name, with the league's own name in it. (Where a learner in WSL
+    keeps its replay, leagues were told apart by name alone up to version 0.5; now by their
+    whole folder, ``wsl_replay_cache.py``.)"""
 
     return f"{run}-blk{number}"
 
@@ -305,9 +323,30 @@ def trial_command(
     return command
 
 
+_TRAINER_MODULE: Any = None
+
+
+def trainer_module() -> Any:
+    """This copy's tools/train_forever.py as a module, loaded the first time it is needed."""
+
+    global _TRAINER_MODULE
+    if _TRAINER_MODULE is None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("train_forever_of_auto_detour", TRAINER)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module  # its dataclasses look themselves up there
+        spec.loader.exec_module(module)
+        _TRAINER_MODULE = module
+    return _TRAINER_MODULE
+
+
 def forget_replay(run: str) -> None:
     """Clear a league's saved replay (several GB, where the learner runs). A league without
-    one begins with an empty replay, as every new league does."""
+    one begins with an empty replay, as every new league does. In WSL only the folder named
+    after this copy's own league folder (``wsl_replay_cache.py``): never one kept under the
+    league's name alone, which may be another copy's league of the same name."""
 
     if not re.fullmatch(r"[A-Za-z0-9._-]+", run):
         raise StepError(f"'{run}' is not a name to hand to a shell")
@@ -315,9 +354,13 @@ def forget_replay(run: str) -> None:
     shutil.rmtree(RUNS_ROOT / run / NATIVE_REPLAY_FOLDER, ignore_errors=True)
     if THIS_PC.gpu_learner != LEARNER_WSL:
         return
+    try:
+        folder = wsl_replay_folder(trainer_module().wsl_path(RUNS_ROOT / run))
+    except SystemExit:
+        return  # not on a lettered drive: no learner in WSL could have kept one
+    # --exec: no Linux shell in between, so the name is passed as it is.
     subprocess.call(
-        ["wsl.exe", "-d", WSL_DISTRO, "--", "bash", "-lc",
-         f"rm -rf ~/tmrl-runs/shared-learner/{run}"],
+        ["wsl.exe", "-d", WSL_DISTRO, "--cd", "~", "--exec", "rm", "-rf", "--", folder],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )  # fmt: skip
 
@@ -335,11 +378,10 @@ def end_frozen(run: str, process: subprocess.Popen[bytes]) -> None:
 
     stop_league(run)
     if THIS_PC.gpu_learner == LEARNER_WSL:
-        subprocess.call(
-            ["wsl.exe", "-d", WSL_DISTRO, "--", "pkill", "-9", "-f",
-             f"shared_learner.py --run .*/{run} "],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )  # fmt: skip
+        # As the trainer ends one: matched by this copy's own folder of the trial, and with
+        # no Linux shell in between (through one, the pattern was split at its spaces and
+        # pkill took "--run" for an option of its own, so it ended nothing).
+        trainer_module().end_wsl_learner(RUNS_ROOT / run)
     # A learner that runs where the trainer does is the trial's own child: its controller
     # ends it after the cars, and if the controller is ended below, the cars and the learner
     # stop by themselves once its heartbeat stops (on Windows the whole tree is ended).
@@ -355,25 +397,78 @@ def end_frozen(run: str, process: subprocess.Popen[bytes]) -> None:
             process.kill()
 
 
+def stop_grace_s() -> float:
+    """How long a trial that was asked to stop may take to end: as long as the trainer
+    waits for its learner to stop and finish its last save, and a few minutes for its cars."""
+
+    trainer = trainer_module()
+    return float(trainer.LEARNER_STOP_WAIT_S + trainer.LEARNER_SAVE_MAX_S) + (
+        CARS_STOP_MINUTES * 60
+    )
+
+
 def mine(folder: Path) -> bool:
     return (folder / MARKER).is_file()
 
 
-def remove_trial(trial: str, track_id: str) -> list[str]:
+def car_names(trial: str, cars: int | None = None) -> list[str]:
+    """The names of a trial's cars: those its league record names, and those the trainer
+    gives a league of ``cars`` cars (``forever_league.default_members``). Only names of
+    this trial's own cars, whatever a record says, so no other league's folder is meant."""
+
+    names: set[str] = set()
+    try:
+        spec = read_league_spec(RUNS_ROOT / trial / RUN_FILE)
+    except LeagueError:
+        spec = None
+    if spec is not None:
+        names.update(member.name for member in spec.members)
+    if cars:
+        names.update(member.name for member in default_members(trial, cars))
+    own = re.compile(re.escape(trial) + r"-m[0-9]{2}")
+    return sorted(name for name in names if own.fullmatch(name))
+
+
+def mark_trial(trial: str, cars: int | None, league: str) -> None:
+    """Leave this tool's marker in a trial's league folder and in each of its cars' folders
+    that is there. Before the trial began, none of those names was a folder this tool did
+    not make (``remove_trial`` said so, and the trial was not begun), so every one there
+    now is the trial's own."""
+
+    for folder in (RUNS_ROOT / trial, *(RUNS_ROOT / name for name in car_names(trial, cars))):
+        if folder.is_dir() and not mine(folder):
+            with contextlib.suppress(OSError):
+                (folder / MARKER).write_text(f"block trial of league {league}\n", encoding="utf-8")
+
+
+def remove_trial(trial: str, track_id: str, cars: int | None = None) -> list[str]:
     """Remove a trial's league, its cars, its saved replay and its copy of the track. Only
-    folders that carry this tool's marker go; returns what could not be removed."""
+    folders that carry this tool's marker go, and of the cars only the trial's own
+    (``car_names``): a folder of such a name without the marker is someone else's and is
+    left, said as "not made by this tool". Returns what could not be removed."""
 
     left: list[str] = []
     root = RUNS_ROOT / trial
-    if root.exists():
-        if not mine(root):
-            left.append(f"runs/forever/{trial} (not made by this tool)")
-        else:
+    if root.exists() and not mine(root):
+        left.append(f"runs/forever/{trial} (not made by this tool)")
+    else:
+        names = car_names(trial, cars)  # read before the league's record goes
+        if root.exists():
             forget_replay(trial)
-            for folder in [*sorted(RUNS_ROOT.glob(f"{trial}-m[0-9][0-9]")), root]:
-                shutil.rmtree(folder, ignore_errors=True)
-                if folder.exists():
-                    left.append(f"runs/forever/{folder.name}")
+        for name in names:
+            folder = RUNS_ROOT / name
+            if not folder.exists():
+                continue
+            if not mine(folder):
+                left.append(f"runs/forever/{name} (not made by this tool)")
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
+            if folder.exists():
+                left.append(f"runs/forever/{name}")
+        if root.exists():
+            shutil.rmtree(root, ignore_errors=True)
+            if root.exists():
+                left.append(f"runs/forever/{trial}")
     copy = TRACKS_ROOT / track_id
     if copy.exists():
         if not mine(copy):
@@ -473,11 +568,100 @@ def verdict(paired: dict[str, Any], min_gain_s: float) -> tuple[bool, str]:
 # --------------------------------------------------------------------------------------
 
 
+def timed_driver(path: Path) -> dict[str, Any]:
+    """The driver's weights in a league's champion file, as the timing tool reads them
+    (``compare_drivers.actor_state``)."""
+
+    from tmrl_speedrun.safe_load import load_state
+
+    saved = load_state(path)
+    if isinstance(saved, dict):
+        if isinstance(saved.get("actor"), dict):
+            return saved["actor"]
+        learner = saved.get("learner")
+        if isinstance(learner, dict) and isinstance(learner.get("actor"), dict):
+            return learner["actor"]
+    raise StepError(f"{path.name} holds no driver")
+
+
+def with_timed_driver(trial_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The trial's saved learner with its driver set to the very one that was timed (its
+    champion, ``league-best.pt``), and that driver.
+
+    At its end the learner's own driver is whatever it last learned, not the champion the
+    league's tests picked and the timing measured; handed over as it is, the league would
+    take over another driver than the one that won. So the champion's weights replace the
+    driver's everywhere the learner keeps one: its weights (``actor``), its full state
+    that a restart on the same device takes up (``full``), and its running average, which
+    the testing cars drive (``average_actor``). A QR-SAC learner keeps no target copy of
+    its driver. Its critics, temperature and optimizers stay its own. ``StepError`` when
+    the champion does not fit the learner."""
+
+    import torch
+
+    from tmrl_speedrun.safe_load import load_state
+
+    state = load_state(trial_root / LEARNER_STATE_FILE)
+    champion = timed_driver(trial_root / BOARD_DRIVER)
+    if not isinstance(state, dict) or not isinstance(state.get("actor"), dict):
+        raise StepError("the trial's saved learner holds no driver")
+    own = state["actor"]
+    fits = set(own) == set(champion) and all(
+        isinstance(champion[key], torch.Tensor)
+        and tuple(champion[key].shape) == tuple(own[key].shape)
+        for key in own
+    )
+    if not fits:
+        raise StepError("the trial's champion is not built like its learner's driver")
+
+    def copied() -> dict[str, Any]:
+        return {key: value.detach().clone() for key, value in champion.items()}
+
+    state["actor"] = copied()
+    if isinstance(state.get("average_actor"), dict):
+        state["average_actor"] = copied()
+    full = state.get("full")
+    if isinstance(full, dict) and isinstance(full.get("actor"), dict):
+        full["actor"] = copied()
+    return state, champion
+
+
+def drives_the_champion(path: Path, champion: dict[str, Any]) -> bool:
+    """Whether every driver the saved learner at ``path`` keeps is ``champion``, tensor by
+    tensor (``with_timed_driver``)."""
+
+    import torch
+
+    from tmrl_speedrun.safe_load import load_state
+
+    try:
+        state = load_state(path)
+    except Exception:  # a file that will not load holds no driver at all
+        return False
+    if not isinstance(state, dict):
+        return False
+    full = state.get("full")
+    drivers = [state.get("actor")]
+    if "average_actor" in state:
+        drivers.append(state.get("average_actor"))
+    if isinstance(full, dict) and "actor" in full:
+        drivers.append(full.get("actor"))
+    return all(
+        isinstance(driver, dict)
+        and set(driver) == set(champion)
+        and all(torch.equal(driver[key], champion[key]) for key in champion)
+        for driver in drivers
+    )
+
+
 def adopt(league_root: Path, trial_root: Path, number: int) -> Path:
-    """Give the league the trial's learner. The league's own is put aside first and its
-    saved replay cleared (those rows are of the way the driver has just left). The cars
-    take the learner's driver when the league next starts, and the league's own tests put
-    it on the board. Returns where the league's learner as it was is kept.
+    """Give the league the trial's learner, driving the trial's champion: the driver that
+    was timed against the league's (``with_timed_driver``). It is written, read back and
+    checked tensor by tensor before anything of the league's changes; ``StepError`` if it
+    is not that driver. The league's own learner is put aside first and its saved replay
+    cleared (those rows are of the way the driver has just left). The cars take the
+    learner's driver when the league next starts, and the league's own tests put it on the
+    board. Returns where the league's learner as it was is kept.
 
     The league's save before its newest (learner-state.bak.pt) is put aside too, beside it
     (``learner-state.before-block-<n>.bak.pt``; dropped when one is there already). Left in
@@ -489,10 +673,22 @@ def adopt(league_root: Path, trial_root: Path, number: int) -> Path:
     league's: once the trial's folder is removed, there is no other copy of it until the
     league's next save keeps one as its backup."""
 
+    import torch
+
     state = league_root / LEARNER_STATE_FILE
     source = trial_root / LEARNER_STATE_FILE
     if not state.is_file() or not source.is_file():
         raise StepError("a saved learner is missing, so nothing was changed")
+    handed, champion = with_timed_driver(trial_root)
+    fresh = state.with_name(state.name + ".new")
+    with fresh.open("wb") as writing:
+        torch.save(handed, writing)
+        writing.flush()
+        with contextlib.suppress(OSError):  # a folder that does not take it
+            os.fsync(writing.fileno())
+    if not drives_the_champion(fresh, champion):
+        fresh.unlink(missing_ok=True)
+        raise StepError("the learner written for the league does not drive the timed champion")
     aside = league_root / f"learner-state.before-block-{number}.pt"
     if not aside.exists():
         shutil.copyfile(state, aside)
@@ -503,12 +699,6 @@ def adopt(league_root: Path, trial_root: Path, number: int) -> Path:
             backup.unlink()
         else:
             replace_file(backup, backup_aside)
-    fresh = state.with_name(state.name + ".new")
-    with source.open("rb") as reading, fresh.open("wb") as writing:
-        shutil.copyfileobj(reading, writing, 1024 * 1024)
-        writing.flush()
-        with contextlib.suppress(OSError):  # a folder that does not take it
-            os.fsync(writing.fileno())
     replace_file(fresh, state)
     forget_replay(league_root.name)
     return aside
@@ -544,54 +734,82 @@ class Step:
 
 
 def run_trial(
-    step: Step, command: list[str], trial: str, *, minutes: float, within: float, label: str
-) -> tuple[bool, float]:
-    """Run a trial league; whether it ended the ordinary way, and how many minutes it ran.
-    It is ended early when it has no finished lap after ``within`` minutes, and when the
-    step is asked to stop."""
+    step: Step,
+    command: list[str],
+    trial: str,
+    *,
+    minutes: float,
+    within: float,
+    label: str,
+    cars: int | None = None,
+) -> tuple[str, float]:
+    """Run a trial league of ``cars`` cars; how it ended (forever_league's
+    SESSION_COMPLETED, SESSION_FAILED or SESSION_INTERRUPTED, from the trainer's exit code)
+    and how many minutes it ran. It is ended early when it has no finished lap after
+    ``within`` minutes, and when the step is asked to stop. A learner that froze ends it as
+    interrupted: that says nothing of the block. So does a trial that was asked to stop and
+    is still there after ``stop_grace_s``: it is ended as a frozen one is."""
 
     root = RUNS_ROOT / trial
     learner_status = root / "learner-status.json"
     began = time.time()
-    asked = False
+    asked_at: float | None = None
+    next_ask = 0.0
     next_line = began + 60.0
-    with (step.folder / f"{trial}.out").open("ab") as out:
-        process = subprocess.Popen(
-            command, cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-            env=dict(os.environ, **{NO_GAME_KILL_BLOCKS_ENV: "1"}),
-        )  # fmt: skip
-        # The marker goes in as soon as the league's folder is there, so a trial that is
-        # cut short can still be cleared away.
-        while process.poll() is None:
-            time.sleep(POLL_S)
-            if root.is_dir() and not mine(root):
-                (root / MARKER).write_text(f"block trial of league {step.run}\n", encoding="utf-8")
-            used = (time.time() - began) / 60
-            best = board_seconds(root)
-            if time.time() >= next_line:
-                next_line = time.time() + 60.0
-                lap = "no finished lap yet" if best is None else f"fastest tested {best:.3f} s"
-                step.say(f"{label}: {used:.0f} of {minutes:g} minutes, {lap}")
-                step.status(state="trial", trial=trial, minutes=round(used, 1), board_s=best)
-            if asked:
-                continue
-            if step.stopped() or (used > within and best is None):
-                # Asked once; the trial saves and ends by itself.
-                asked = True
-                stop_league(trial)
-            else:
-                try:
-                    quiet = time.time() - max(learner_status.stat().st_mtime, began)
-                except OSError:
-                    quiet = time.time() - began
-                if quiet > FROZEN_MINUTES * 60:
-                    step.say(f"{label}: its learner has written nothing for {quiet / 60:.0f} min")
-                    end_frozen(trial, process)
-                    return False, (time.time() - began) / 60
-        code = process.wait()
-    if root.is_dir() and not mine(root):
-        (root / MARKER).write_text(f"block trial of league {step.run}\n", encoding="utf-8")
-    return code == 0, (time.time() - began) / 60
+    try:
+        with (step.folder / f"{trial}.out").open("ab") as out:
+            process = subprocess.Popen(
+                command, cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                env=dict(os.environ, **{NO_GAME_KILL_BLOCKS_ENV: "1"}),
+            )  # fmt: skip
+            # The marker goes in as soon as the league's and its cars' folders are there, so
+            # a trial that is cut short can still be cleared away.
+            while process.poll() is None:
+                time.sleep(POLL_S)
+                mark_trial(trial, cars, step.run)
+                used = (time.time() - began) / 60
+                best = board_seconds(root)
+                if time.time() >= next_line:
+                    next_line = time.time() + 60.0
+                    lap = "no finished lap yet" if best is None else f"fastest tested {best:.3f} s"
+                    step.say(f"{label}: {used:.0f} of {minutes:g} minutes, {lap}")
+                    step.status(state="trial", trial=trial, minutes=round(used, 1), board_s=best)
+                if asked_at is not None:
+                    # Asked already: the trial saves and ends by itself. The request is made
+                    # again now and then (one made before its session began is lost), and a
+                    # trial that outlasts every wait is ended.
+                    waited = time.time() - asked_at
+                    if waited > stop_grace_s():
+                        step.say(
+                            f"{label}: it has not stopped {waited / 60:.0f} min after it was "
+                            "asked to; it is ended."
+                        )
+                        end_frozen(trial, process)
+                        return SESSION_INTERRUPTED, (time.time() - began) / 60
+                    if time.time() >= next_ask:
+                        next_ask = time.time() + ASK_AGAIN_S
+                        stop_league(trial)
+                    continue
+                if step.stopped() or (used > within and best is None):
+                    asked_at = time.time()
+                    next_ask = asked_at + ASK_AGAIN_S
+                    stop_league(trial)
+                else:
+                    try:
+                        quiet = time.time() - max(learner_status.stat().st_mtime, began)
+                    except OSError:
+                        quiet = time.time() - began
+                    if quiet > FROZEN_MINUTES * 60:
+                        step.say(
+                            f"{label}: its learner has written nothing for {quiet / 60:.0f} min"
+                        )
+                        end_frozen(trial, process)
+                        return SESSION_INTERRUPTED, (time.time() - began) / 60
+            code = process.wait()
+    finally:
+        # However it ended: every folder the trial made carries the marker.
+        mark_trial(trial, cars, step.run)
+    return session_state_of(code), (time.time() - began) / 60
 
 
 def run(args: argparse.Namespace) -> int:
@@ -660,7 +878,10 @@ def run(args: argparse.Namespace) -> int:
                 out_of_time = True
                 break
             trial_minutes = min(trial_minutes, room)
-        left = remove_trial(trial, track_id)  # what an earlier, interrupted step left
+        # What an earlier, interrupted step left. A folder of the trial's name or of one of
+        # its cars' names that this tool did not make is in the way: the trial is not begun.
+        cars = len(spec.members)
+        left = remove_trial(trial, track_id, cars)
         if left:
             step.say(f"{label} cannot begin: {', '.join(left)} is in the way.")
             return 1
@@ -692,18 +913,26 @@ def run(args: argparse.Namespace) -> int:
             f"({describe_box(tried)}), for up to {trial_minutes:.3g} minutes."
         )
         command = trial_command(run_name, spec, backend, trial, track_id, trial_minutes)
-        ok, minutes = run_trial(
+        ended, minutes = run_trial(
             step, command, trial, minutes=trial_minutes,
-            within=args.finish_within_minutes, label=label,
+            within=args.finish_within_minutes, label=label, cars=cars,
         )  # fmt: skip
         trial_root = RUNS_ROOT / trial
         note |= {"minutes": round(minutes, 1), "board_s": board_seconds(trial_root)}
-        if step.stopped():
-            step.say("Stopped; the trial is cleared away and the league is as it was.")
-            remove_trial(trial, track_id)
+        if step.stopped() or ended == SESSION_INTERRUPTED:
+            # Asked to stop, or the trial stopped early for a reason of its own (too little
+            # disk space, a frozen learner, a stop it did not end on): either way nothing is
+            # known of the block.
+            step.say(
+                "Stopped; the trial is cleared away and the league is as it was."
+                if step.stopped()
+                else f"{label} stopped early (too little disk space, its learner froze, or it "
+                "did not end when asked); it is cleared away and the league is as it was."
+            )
+            remove_trial(trial, track_id, cars)
             step.status(state="stopped")
             return 0  # no result: the step is due again when the league next stalls
-        if not ok:
+        if ended == SESSION_FAILED:
             kept, why = False, "its league ended with an error"
         elif note["board_s"] is None:
             kept, why = False, f"no finished lap in {args.finish_within_minutes:g} minutes"
@@ -720,7 +949,7 @@ def run(args: argparse.Namespace) -> int:
             for name in (LAP_PATH_FILE, BOARD_FILE):
                 if (trial_root / name).is_file():
                     shutil.copyfile(trial_root / name, folder / f"trial-{number_of}-{name}")
-            left = remove_trial(trial, track_id)
+            left = remove_trial(trial, track_id, cars)
             if left:
                 step.say(f"Could not remove: {', '.join(left)}.")
             continue
@@ -732,14 +961,14 @@ def run(args: argparse.Namespace) -> int:
             aside = adopt(root, trial_root, number)
         except (StepError, OSError) as exc:
             step.say(f"{label}: {why}, but its driver could not be handed over: {exc}.")
-            remove_trial(trial, track_id)
+            remove_trial(trial, track_id, cars)
             return 1
         result |= {"kept": True, "kept_trial": number_of, "learner_as_it_was": aside.name}
         step.say(
             f"{label}: {why}. The league trains on from this driver, on its own track without "
             f"the block. Its learner as it was is kept as {aside.name}."
         )
-        left = remove_trial(trial, track_id)
+        left = remove_trial(trial, track_id, cars)
         if left:
             step.say(f"Could not remove: {', '.join(left)}.")
         return finish("kept", why)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import MutableMapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -56,11 +57,32 @@ class ThisPC:
     wsl_distro: str = DEFAULT_WSL_DISTRO
     cars: int | None = None  # cars a new league is proposed with (one CPU core each)
     card: str = ""  # the graphics card's name, for messages
+    # On a PC with more than one NVIDIA card: the one the setup chose, tested and recorded,
+    # by its nvidia-smi index (the PCI bus order, which CUDA follows with CUDA_DEVICE_ORDER
+    # set to PCI_BUS_ID). None on a PC with one card, and in records made before.
+    cuda_index: int | None = None
     found: bool = False  # whether a setup wrote the file
 
     @property
     def has_gpu_learner(self) -> bool:
         return self.gpu_learner != LEARNER_NONE
+
+    def cuda_environment(self) -> dict[str, str]:
+        """The environment that puts PyTorch's "cuda" on the card the setup chose and tested
+        (empty when it recorded none, or when the learner is not on a card here)."""
+
+        if self.cuda_index is None or self.gpu_learner != LEARNER_HERE:
+            return {}
+        return {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(self.cuda_index)}
+
+    def use_card(self, environ: MutableMapping[str, str] | None = None) -> None:
+        """The one place the chosen card is set: in this process's environment (before
+        PyTorch starts), so the learner, the cars and everything else it starts use it too.
+        A CUDA_VISIBLE_DEVICES the person set themselves is left as it is."""
+
+        environ = os.environ if environ is None else environ
+        if "CUDA_VISIBLE_DEVICES" not in environ:
+            environ.update(self.cuda_environment())
 
     def describe(self) -> str:
         where = {
@@ -75,6 +97,8 @@ class ThisPC:
     def to_json(self) -> dict[str, object]:
         record = asdict(self)
         del record["found"]
+        if self.cuda_index is None:
+            del record["cuda_index"]  # a PC with one card: its record is as it always was
         return {"kind": SCHEMA, **record}
 
     def write(self, root: Path) -> Path:
@@ -101,6 +125,7 @@ class ThisPC:
         distro = raw.get("wsl_distro")
         cars = raw.get("cars")
         card = raw.get("card")
+        index = raw.get("cuda_index")
         low, high = CARS_LIMITS
         return cls(
             gpu_learner=learner if learner in LEARNERS else DEFAULT_LEARNER,
@@ -111,5 +136,10 @@ class ThisPC:
                 else None
             ),
             card=card if isinstance(card, str) else "",
+            cuda_index=(
+                index
+                if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < 64
+                else None
+            ),
             found=True,
         )

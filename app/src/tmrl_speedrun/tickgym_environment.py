@@ -31,10 +31,12 @@ champion tests several such starts so that no single lucky lap decides them.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import json
 import math
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,7 +47,7 @@ import numpy as np
 from tmrl_speedrun.config import ProjectConfig
 from tmrl_speedrun.control.base import ActionRateLimiter
 from tmrl_speedrun.environment import EnvironmentStep, ResetResult, _Pipeline
-from tmrl_speedrun.forever_files import atomic_json
+from tmrl_speedrun.forever_files import atomic_json, replace_file
 from tmrl_speedrun.kill_blocks import CAR_REACH_M, KillBlock, block_entered
 from tmrl_speedrun.networks import NETWORKS
 from tmrl_speedrun.progress import Centerline, validate_live_map_binding
@@ -301,6 +303,10 @@ class TickGymEnvironment:
         self._episode = 0  # stamps the frames of the race being driven
         self._episodes_started = 0
         self._from_saved_point = False
+        # Whether this race began from a later start (``delay_start``): a champion's test lap
+        # whose first ticks were driven with the controls let go. Its time holds that wait,
+        # and no driver chose those ticks, so it is never kept as the fastest lap.
+        self._delayed_start = False
         self._sequence = 0
         self._distance_m = 0.0
         self._previous_position: tuple[float, float, float] | None = None
@@ -426,6 +432,7 @@ class TickGymEnvironment:
         self._episodes_started += 1
         self._episode = self._episodes_started
         self._from_saved_point = False
+        self._delayed_start = False
         self._distance_m = 0.0
         self._previous_position = None
         self.limiter.reset()
@@ -449,6 +456,7 @@ class TickGymEnvironment:
         if ticks == 0:
             raise ValueError("a start delay of 0 ticks is the standard start; just drive")
         sample = gym.step(ticks, steer=0, accelerate=False, brake=False)
+        self._delayed_start = True  # until the next reset
         return self._with_sight(sample, self.pipeline.reset(self._frame(sample)))
 
     def step(self, requested: Action) -> EnvironmentStep:
@@ -484,8 +492,9 @@ class TickGymEnvironment:
                 result = self._entered_kill_block(result, block)
         if result.terminated or result.truncated:
             self._terminal_sealed = True
-            # A race continued from a saved point is not a lap driven from the start.
-            if result.reason == "finish" and not self._from_saved_point:
+            # A race continued from a saved point is not a lap driven from the start, and one
+            # from a later start (``delay_start``) began with ticks no driver chose.
+            if result.reason == "finish" and not self._from_saved_point and not self._delayed_start:
                 self._keep_best_lap(int(result.frame.race_time_ms))
         return result
 
@@ -683,11 +692,22 @@ class TickGymEnvironment:
             self._best_lap_ms is not None and finish_ms >= self._best_lap_ms
         ):
             return
+        folder = self.best_lap_dir
+        inputs, path = folder / BEST_LAP_INPUTS_FILE, folder / BEST_LAP_PATH_FILE
+        # Each written whole under a name of its own first, then put in place: a reader (the
+        # Maps page, the league copying the lap) sees the old file or the new one, never a
+        # part. The record comes last, as it says which lap the other two are.
+        scratch_inputs = folder / f".{inputs.name}.{os.getpid()}.tmp"
+        scratch_path = folder / f".{path.name}.{os.getpid()}.tmp"
         try:
-            self.best_lap_dir.mkdir(parents=True, exist_ok=True)
-            exported = self.export_lap(self.best_lap_dir / BEST_LAP_INPUTS_FILE)
+            folder.mkdir(parents=True, exist_ok=True)
+            exported = self.export_lap(scratch_inputs)
+            lines = ["# x,y,z", *(f"{x:.2f},{y:.2f},{z:.2f}" for x, y, z in self._path), ""]
+            scratch_path.write_text("\n".join(lines), encoding="utf-8")
+            replace_file(scratch_inputs, inputs)
+            replace_file(scratch_path, path)
             atomic_json(
-                self.best_lap_dir / BEST_LAP_RECORD_FILE,
+                folder / BEST_LAP_RECORD_FILE,
                 {
                     "finish_ms": finish_ms,
                     "exported_finish_ms": exported,
@@ -696,9 +716,10 @@ class TickGymEnvironment:
                     "map_path": str(self.settings.map_path),
                 },
             )
-            lines = ["# x,y,z", *(f"{x:.2f},{y:.2f},{z:.2f}" for x, y, z in self._path), ""]
-            (self.best_lap_dir / BEST_LAP_PATH_FILE).write_text("\n".join(lines), encoding="utf-8")
         except Exception as exc:  # keeping a souvenir must never stop training
+            for scratch in (scratch_inputs, scratch_path):
+                with contextlib.suppress(OSError):
+                    scratch.unlink(missing_ok=True)
             self.log(f"could not save the best lap's inputs: {type(exc).__name__}: {exc}")
             return
         self._best_lap_ms = finish_ms

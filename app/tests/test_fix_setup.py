@@ -385,6 +385,99 @@ def test_nvidia_cards_get_their_build_by_compute_capability(
     assert setup.nvidia_capabilities() == {}
 
 
+def test_of_two_nvidia_cards_the_one_chosen_is_tested_recorded_and_trained_on(
+    setup: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tmrl_speedrun.this_pc import LEARNER_HERE, LEARNER_WSL, ThisPC
+
+    small, card = "NVIDIA GeForce GT 1030", "NVIDIA GeForce RTX 4070"
+    # The driver's tool gives each card's index (the PCI bus order, as CUDA counts with
+    # CUDA_DEVICE_ORDER=PCI_BUS_ID); the list is in that order, whatever order it printed.
+    monkeypatch.setattr(setup.shutil, "which", lambda _name: "nvidia-smi")
+    asked: list[list[str]] = []
+
+    def run(command: list[str], timeout: float = 30.0) -> tuple[int, str]:
+        asked.append(command)
+        return 0, f"1, {card}, 12282\n0, {small}, 2048"
+
+    monkeypatch.setattr(setup, "run", run)
+    two = setup.nvidia_cards()
+    assert "--query-gpu=index,name,memory.total" in asked[0]
+    assert [name for name, _memory in two] == [small, card] and setup.chosen_nvidia(two) == 1
+    assert setup.chosen_nvidia([]) is None and setup.chosen_nvidia([(card, 8.0)]) == 0
+    assert setup.chosen_nvidia([(small, 8.0), (card, 8.0)]) == 0  # the first of equal ones
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    pc_file = tmp_path / "this-pc.json"
+    monkeypatch.setattr(setup, "THIS_PC_FILE", pc_file)
+    monkeypatch.setattr(setup, "memory_gb", lambda: 16.0)
+    monkeypatch.setattr(setup, "nvidia_capabilities", lambda: {small: 6.1, card: 8.9})
+    monkeypatch.setattr(setup, "all_cards", lambda: [small, card])
+    monkeypatch.setattr(setup, "installed_torch", lambda: "2.9.1+cu128")
+    monkeypatch.setattr(setup, "install", lambda build, installed=None: True)
+    monkeypatch.setattr(setup, "wsl_card_answers", lambda _distro: False)
+    monkeypatch.setattr(setup, "tick_answers", lambda: True)
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    def where(what: str) -> None:
+        environ = os.environ
+        seen.append((what, environ.get("CUDA_VISIBLE_DEVICES"), environ.get("CUDA_DEVICE_ORDER")))
+
+    facts = {
+        "torch": "2.9.1+cu128", "card": True, "card_name": card, "window": True,
+        "tickgym": "1.1.0", "numpy": "2.3.4",
+    }  # fmt: skip
+    monkeypatch.setattr(setup, "loaded", lambda: where("probe") or dict(facts))
+    monkeypatch.setattr(setup, "card_check", lambda: where("step") or (setup.CARD_WORKS, ""))
+
+    # The build is chosen for the RTX 4070 (cu128, not the GT 1030's cu126); the probe and
+    # the test step run on it alone; this-pc.json records it.
+    assert setup.main([]) == 0
+    assert seen == [("probe", "1", "PCI_BUS_ID"), ("step", "1", "PCI_BUS_ID")]
+    assert "CUDA_VISIBLE_DEVICES" not in os.environ and "CUDA_DEVICE_ORDER" not in os.environ
+    record = json.loads(pc_file.read_text(encoding="utf-8"))
+    assert record["gpu_learner"] == "here" and record["card"] == card
+    assert record["cuda_index"] == 1
+    assert f"Chosen     {card} (card 1" in capsys.readouterr().out
+    # Training uses the same card: train_forever puts it in its own environment, which the
+    # learner and the cars it starts inherit (a learner started by hand does the same).
+    pc = ThisPC.load(tmp_path)
+    assert pc.cuda_index == 1 and pc.to_json()["cuda_index"] == 1
+    wanted = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "1"}
+    assert pc.cuda_environment() == wanted
+    environ: dict[str, str] = {"PATH": "x"}
+    pc.use_card(environ)
+    assert environ == {"PATH": "x", **wanted}
+    mine = {"CUDA_VISIBLE_DEVICES": "0"}  # the person's own choice is left as it is
+    pc.use_card(mine)
+    assert mine == {"CUDA_VISIBLE_DEVICES": "0"}
+    for tool in ("train_forever.py", "shared_learner.py"):
+        assert ".use_card()" in (ROOT / "tools" / tool).read_text(encoding="utf-8"), tool
+
+    # One card, a learner not on a card here, or a record made before: as before.
+    monkeypatch.setattr(setup, "run", lambda command, timeout=30.0: (0, f"0, {card}, 12282"))
+    seen.clear()
+    assert setup.main([]) == 0
+    assert seen == [("probe", None, None), ("step", None, None)]
+    assert "cuda_index" not in json.loads(pc_file.read_text(encoding="utf-8"))
+    one = ThisPC.load(tmp_path)
+    assert one.cuda_index is None and one.cuda_environment() == {}
+    assert ThisPC(gpu_learner=LEARNER_WSL, cuda_index=1).cuda_environment() == {}
+    assert ThisPC(gpu_learner=LEARNER_HERE).cuda_environment() == {}
+    assert "cuda_index" not in ThisPC(gpu_learner=LEARNER_HERE).to_json()
+    for odd in (True, -1, "1", 1.0):
+        pc_file.write_text(json.dumps({"gpu_learner": "here", "cuda_index": odd}), "utf-8")
+        assert ThisPC.load(tmp_path).cuda_index is None, odd
+    # A CUDA_VISIBLE_DEVICES the person set: theirs, so nothing is chosen or recorded.
+    monkeypatch.setattr(setup, "run", run)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    seen.clear()
+    assert setup.main([]) == 0
+    assert seen == [("probe", "0", None), ("step", "0", None)]
+    assert "cuda_index" not in json.loads(pc_file.read_text(encoding="utf-8"))
+
+
 def test_linux_gets_rocm_only_for_a_separate_radeon_card(setup: Any) -> None:
     separate = (
         "Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT/7900 XTX] (rev c8)",

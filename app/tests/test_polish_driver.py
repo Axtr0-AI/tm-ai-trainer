@@ -200,3 +200,88 @@ def test_a_nudged_start_is_a_real_lap_and_a_delayed_one_has_its_wait_taken_off()
     assert car.steering == pytest.approx(
         [0.25, 0.25, 0.25 - 11 / 127, 0.25 + 12 / 127, 0.25 + 8 / 127, 0.25]
     )
+
+
+# --------------------------------------------------------------------------------------
+# The saved search and the lap of a driver whose copies all failed
+# --------------------------------------------------------------------------------------
+
+
+def _search_fields() -> dict[str, object]:
+    return {
+        "center": np.arange(4, dtype=np.float32), "best": np.ones(4, dtype=np.float32),
+        "best_ms": 15_500.0, "size": 0.01, "round": 7, "laps": 448, "part": "steer",
+        "kind": "nudged",
+    }  # fmt: skip
+
+
+def test_the_saved_search_is_put_in_place_whole_and_read_back(tmp_path: Path) -> None:
+    path = tmp_path / polish.STATE_FILE
+    polish.save_search(path, **_search_fields())
+    assert sorted(p.name for p in tmp_path.iterdir()) == [polish.STATE_FILE]  # no .tmp left
+    kept = polish.read_search(path)
+    assert int(kept["round"]) == 7 and str(kept["part"]) == "steer" and "kind" in kept
+    assert np.array_equal(kept["center"], np.arange(4, dtype=np.float32))
+    # A save cut off half way (the old in-place write could leave one) stops the run with
+    # words, instead of crashing or starting the search again over a better best.pt.
+    whole = path.read_bytes()
+    path.write_bytes(whole[: len(whole) // 2])
+    with pytest.raises(SystemExit, match=r"cannot be read.*Move it aside"):
+        polish.read_search(path)
+    path.write_bytes(b"")
+    with pytest.raises(SystemExit, match="cannot be read"):
+        polish.read_search(path)
+    fields = _search_fields()
+    del fields["best_ms"]
+    polish.save_search(path, **fields)
+    with pytest.raises(SystemExit, match="lacks best_ms"):
+        polish.read_search(path)
+
+
+def test_the_lap_is_kept_when_only_the_driver_itself_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    import compare_drivers
+
+    state = driver_state()
+    monkeypatch.setattr(compare_drivers, "run_setup", lambda run: (tmp_path, {}, {"seed": 1}, None))
+    monkeypatch.setattr(compare_drivers, "actor_state", lambda path: state)
+    if hasattr(polish, "refuse_iqn_driver"):
+        monkeypatch.setattr(polish, "refuse_iqn_driver", lambda path: None)
+
+    class Copies:
+        def __init__(self, setup: object, workers: int) -> None:
+            pass
+
+        def time(self, jobs: list[tuple[object, object, tuple[int, ...]]]) -> dict[object, object]:
+            # The driver itself finishes; not one of its changed copies does.
+            return {tag: [(0, 15_900 if tag == "own" else None)] for tag, _values, _ in jobs}
+
+        def close(self) -> None:
+            pass
+
+    class Car:
+        def export_lap(self, path: Path) -> int:
+            path.write_text("inputs", encoding="utf-8")
+            return 15_900
+
+        def close(self) -> None:
+            pass
+
+    class Actor:
+        def load_state_dict(self, weights: object) -> None:
+            self.weights = weights
+
+    monkeypatch.setattr(polish, "Simulators", Copies)
+    monkeypatch.setattr(polish, "build_car", lambda setup: (Car(), Actor(), None))
+    monkeypatch.setattr(polish, "drive_lap", lambda car, driver, start: (15_900, 1.0, None))
+    out = tmp_path / "out"
+    args = SimpleNamespace(run="r", driver=str(tmp_path / "d.pt"), out=str(out), copies=3,
+                           seed=1, size=0.003, workers=1)  # fmt: skip
+    assert polish.lap(args) == 0
+    printed = capsys.readouterr().out
+    assert "15.900 s; 0 of 3 copies finished: none to compare" in printed
+    assert (out / "lap-driver.pt").is_file() and (out / "lap.json").is_file()
+    kept = torch.load(out / "lap-driver.pt", weights_only=False)
+    layout = polish.layout_of(state)
+    assert np.array_equal(polish.flatten(kept["actor"], layout), polish.flatten(state, layout))

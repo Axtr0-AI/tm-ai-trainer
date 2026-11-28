@@ -296,6 +296,23 @@ def test_a_race_taken_up_from_a_saved_point_is_never_weighed(tmp_path: Path) -> 
     assert state is not None and state.version == 0
 
 
+def test_a_race_from_a_later_start_never_becomes_the_trail(tmp_path: Path) -> None:
+    # A test lap from a start variant: its first ticks are driven with the controls let
+    # go, which no driver chose, so it must not shape what the other cars follow.
+    config = _config(tmp_path)
+    car = _car(config, tmp_path, StraightGym())
+    car.reset()
+    car.delay_start(3)
+    steps = _drive_on(car)
+    assert steps[-1].truncated and steps[-1].info["frontier_time_up"]
+    state = trail.read_state(car.trail_dir)
+    assert state is not None and state.version == 0 and car.adopted == 0
+    # The next race from the real start is weighed as ever.
+    _race(car)
+    state = trail.read_state(car.trail_dir)
+    assert state is not None and state.version == 1 and car.adopted == 1
+
+
 # --------------------------------------------------------------------------------------
 # The second design: toward the map's own checkpoints, and only over ground
 # --------------------------------------------------------------------------------------
@@ -661,6 +678,58 @@ def test_with_the_ways_on_a_race_leaves_ways_and_the_next_ones_drive_to_them(
     grown = trail.read_ways(folder)
     assert grown is not None and len(grown.cells) > 18
     assert trail.read_state(folder) == state
+
+
+def test_with_the_ways_on_a_race_from_a_later_start_leaves_no_ways(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    gym = StraightGym(checkpoint_at=1e9, finish_at=1e9)
+    car = _car(config, tmp_path, gym, ways=True, way_share=0.0, pointer_share=0.0)
+    folder = car.trail_dir
+    # A test lap from a start variant (the controls let go for its first ticks): no ways.
+    car.reset()
+    car.delay_start(3)
+    assert _drive_on(car)[-1].info["frontier_time_up"]
+    ways = trail.read_ways(folder)
+    assert ways is None or not ways.cells
+    state = trail.read_state(folder)
+    assert state is not None and state.version == 0 and car.adopted == 0
+    # The same race from the real start leaves them, as ever.
+    _race(car)
+    ways = trail.read_ways(folder)
+    assert ways is not None and ways.level == 0 and len(ways.cells) >= 15
+
+
+def test_a_lap_from_a_later_start_is_never_kept_as_the_fastest_lap(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    best = tmp_path / "car"
+    gym = StraightGym(checkpoint_at=1e9, finish_at=200.0)
+    car = _car(config, tmp_path, gym, best_lap_dir=best)
+    exported: list[Path] = []
+
+    def export(path: Path) -> int:
+        exported.append(Path(path))
+        Path(path).write_text("inputs\n", encoding="utf-8")
+        return 5_004
+
+    car.export_lap = export
+    # A champion's test lap from a start variant: its first ticks with the controls let go,
+    # and that wait in its time. It finishes, but it is no lap a driver drove: not kept.
+    car.reset()
+    car.delay_start(3)
+    assert _drive_on(car)[-1].reason == "finish"
+    assert exported == [] and not best.exists()
+    # The same lap from the real start is kept: the inputs and the path each written whole
+    # under a name of their own first, and the record last.
+    last = _race(car)[-1]
+    assert last.reason == "finish"
+    record = json.loads((best / gym_env.BEST_LAP_RECORD_FILE).read_text(encoding="utf-8"))
+    assert record["finish_ms"] == last.frame.race_time_ms and record["exported_finish_ms"] == 5_004
+    assert (best / gym_env.BEST_LAP_INPUTS_FILE).read_text(encoding="utf-8") == "inputs\n"
+    assert (best / gym_env.BEST_LAP_PATH_FILE).read_text(encoding="utf-8").startswith("# x,y,z")
+    assert len(exported) == 1 and exported[0].name != gym_env.BEST_LAP_INPUTS_FILE
+    assert sorted(path.name for path in best.iterdir()) == sorted(
+        (gym_env.BEST_LAP_RECORD_FILE, gym_env.BEST_LAP_INPUTS_FILE, gym_env.BEST_LAP_PATH_FILE)
+    )  # nothing half-written is left
 
 
 def test_with_the_ways_on_a_checkpoint_moves_the_trail_and_the_ways_begin_anew(

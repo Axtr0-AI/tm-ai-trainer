@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -376,3 +377,143 @@ def test_the_helper_sends_its_state_obeys_a_command_and_ignores_the_rest() -> No
     assert source.obeyed == [Command(COMMAND_ID, "stop")]  # the unknown command was not passed on
     assert any("not a known command" in line for line in said)
     assert not any("the-token" in line for line in said)  # the token is never printed
+
+
+class KeptToken:
+    """Where the PC keeps its token, as far as a running helper looks at it."""
+
+    def __init__(self, token: str | None) -> None:
+        self.token = token
+
+    def read(self) -> str | None:
+        return self.token
+
+
+class OneSocket:
+    """A connection that hands the helper these frames, then nothing."""
+
+    def __init__(self, frames: list[str]) -> None:
+        self.frames = list(frames)
+        self.sent: list[dict] = []
+
+    def send(self, text: str) -> None:
+        self.sent.append(json.loads(text))
+
+    def recv(self, timeout: float | None = None) -> str:
+        if self.frames:
+            return self.frames.pop(0)
+        raise TimeoutError
+
+
+def test_a_helper_stops_once_this_pc_no_longer_keeps_its_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tmrl_speedrun import panel_link
+
+    stop = json.dumps({"type": "command", "id": COMMAND_ID, "name": "stop"})
+    # Forgotten here (--unlink) while a command is carried out: its answer still goes out,
+    # then the helper stops instead of staying linked on its own.
+    kept = KeptToken("the-token")
+    source = FakeSource()
+
+    def obey_and_forget(command: Command) -> list[dict]:
+        kept.token = None
+        return FakeSource.obey(source, command)
+
+    source.obey = obey_and_forget  # type: ignore[method-assign]
+    link = Link("https://panel.example", "the-token", source, sleep=lambda _s: None, store=kept)
+    socket = OneSocket([stop])
+    with pytest.raises(LinkError, match=panel_link.UNLINKED_HERE):
+        link.serve(socket, until=time.monotonic() + 5)
+    assert [message["type"] for message in socket.sent][-1] == "result"
+    # Replaced by a new link while connected and quiet: seen at the next look.
+    monkeypatch.setattr(panel_link, "TOKEN_LOOK_S", 0.0)
+    kept = KeptToken("a-newer-token")
+    link = Link("https://panel.example", "the-token", FakeSource(), sleep=lambda _s: None,
+                store=kept)  # fmt: skip
+    with pytest.raises(LinkError, match=panel_link.UNLINKED_HERE):
+        link.serve(OneSocket([]), until=time.monotonic() + 5)
+    # Before each connection: one forgotten while the helper waited to connect again is not
+    # used again, and one forgotten before the first is not used at all.
+    tries: list[str] = []
+
+    def unreachable(address: str, **_how: object) -> object:
+        tries.append(address)
+        raise OSError("the internet is down")
+
+    kept = KeptToken("the-token")
+    link = Link("https://panel.example", "the-token", FakeSource(), connect=unreachable,
+                say=lambda _text: None, sleep=lambda _s: setattr(kept, "token", None),
+                store=kept)  # fmt: skip
+    with pytest.raises(LinkError, match=panel_link.UNLINKED_HERE):
+        link.run(until=time.monotonic() + 30)
+    assert len(tries) == 1
+    with pytest.raises(LinkError, match=panel_link.UNLINKED_HERE):
+        link.run(until=time.monotonic() + 30)
+    assert len(tries) == 1
+    # Without a store to look at (as in the tests above), nothing of this applies.
+    Link("https://panel.example", "t", FakeSource()).still_linked()
+
+
+def _helper_tool() -> Any:
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "tools" / "panel_link.py"
+    spec = importlib.util.spec_from_file_location("panel_link_tool", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_forgetting_the_token_here_says_to_close_a_helper_that_still_runs(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tool = _helper_tool()
+    forgotten: list[str] = []
+
+    class Store:
+        def __init__(self, origin: str) -> None:
+            self.origin = origin
+
+        def delete(self) -> None:
+            forgotten.append(self.origin)
+
+    monkeypatch.setattr(tool, "TokenStore", Store)
+    monkeypatch.setitem(sys.modules, "psutil", None)  # this test's own priority stays
+    monkeypatch.chdir(Path.cwd())
+    assert tool.main(["--site", "https://panel.example", "--unlink"]) == 0
+    said = capsys.readouterr().out
+    assert forgotten == ["https://panel.example"]
+    assert "forgotten" in said and "window that is still open" in said
+    assert ("PANEL_LINK" if sys.platform == "win32" else "panel_link.sh") in said
+
+
+def test_a_long_maps_finished_laps_are_times_not_unfinished_laps(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from tmrl_speedrun.panel_link import nonfinish_score_ms
+
+    tool = _helper_tool()
+    # A run's own score for a lap not finished, from its status; without one, two minutes.
+    assert nonfinish_score_ms({"nonfinish_score_ms": 300_000}) == 300_000.0
+    for odd in ({}, None, "a status that is not a record"):
+        assert nonfinish_score_ms(odd) == 120_000.0
+    for value in (True, -5, 0, "300000", float("nan"), float("inf"), None, [300_000]):
+        assert nonfinish_score_ms({"nonfinish_score_ms": value}) == 120_000.0
+    assert tool.lap_seconds(150_000) is None
+    assert tool.lap_seconds(150_000, 300_000.0) == 150.0
+    assert tool.lap_seconds(300_000, 300_000.0) is None
+    # A champion of two and a half minutes on its charts.
+    root = tmp_path / "long-map"
+    root.mkdir()
+    test = {"event": "evaluation", "training_episode": 40, "decision": "promote",
+            "candidate_mean_ms": 150_000.0, "candidate_ms": [150_000]}  # fmt: skip
+    (root / "events.jsonl").write_text(json.dumps(test) + "\n", encoding="utf-8")
+    assert read_history(root / "events.jsonl").champions == ()
+    assert read_history(root / "events.jsonl", nonfinish_ms=300_000.0).champions == ((40, 150.0),)
+    source = tool.PanelSource(SimpleNamespace(STATUS_FILE="status.json"))
+    assert source.history(root).champions == ()
+    (root / "status.json").write_text(json.dumps({"nonfinish_score_ms": 300_000}), "utf-8")
+    assert source.history(root).champions == ((40, 150.0),)

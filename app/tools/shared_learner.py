@@ -12,6 +12,7 @@ controller stops touching its heartbeat file.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -24,6 +25,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PROJECT_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
+
+from tmrl_speedrun.wsl_replay_cache import WSL_REPLAY_FOLDER, wsl_replay_name  # noqa: E402
 
 # Without a heartbeat for this long the controller is gone, and so is the reason to learn.
 HEARTBEAT_TIMEOUT_S = 90.0
@@ -109,14 +112,62 @@ def replay_cache_for(root: Path, requested: str | None) -> Path:
     """Where this league's replay is kept between sessions.
 
     From WSL the league's folder is reached through the slow shared-folder path, where
-    writing gigabytes takes minutes; the home folder is on WSL's own disk.
+    writing gigabytes takes minutes; the home folder is on WSL's own disk. There it is named
+    after the league's whole folder (``wsl_replay_cache.py``): every copy of the trainer
+    keeps its leagues' replays in that one place, and two copies may each have a league of
+    the same name. ``root`` is ``--run`` as given, which is ``train_forever.wsl_path`` of
+    the league's folder: the Windows side names the same folder from that same text. A
+    learner on native Linux, or on Windows, keeps it in the league's folder.
     """
 
     if requested:
         return Path(requested)
     if root.as_posix().startswith("/mnt/"):
-        return Path.home() / "tmrl-runs" / "shared-learner" / root.name
+        return Path.home() / WSL_REPLAY_FOLDER / wsl_replay_name(root.as_posix())
     return root / "learner-replay"
+
+
+def replay_kept_by_name(root: Path, requested: str | None) -> Path | None:
+    """Where a learner in WSL kept this league's replay before replays were named after the
+    league's whole folder (up to version 0.5): under its name alone. ``None`` where that
+    never applied."""
+
+    if requested or not root.as_posix().startswith("/mnt/"):
+        return None
+    return Path.home() / WSL_REPLAY_FOLDER / root.name
+
+
+def take_over_replay_kept_by_name(
+    old: Path, cache: Path, state_id: str, log: Callable[[str], None]
+) -> bool:
+    """Move a replay kept under the league's name alone to the league's own folder name,
+    once, if it is this league's: saved with the very state the learner is about to go on
+    from (a state's id is new at every save, so another copy's league of the same name can
+    never pass for this one). Anything else is left where it is. Returns whether it moved."""
+
+    if cache.exists() or not old.is_dir():
+        return False
+    try:
+        # The replay's meta file (shared_learner.REPLAY_CACHE_META), written with its state.
+        meta = json.loads((old / "replay.json").read_text(encoding="utf-8"))
+        saved = meta.get("state_id") if isinstance(meta, dict) else None
+    except (OSError, ValueError):
+        saved = None
+    if not state_id or saved != state_id:
+        log(
+            f"A replay kept under this league's name alone ({old}) was not saved with this "
+            "league's saved state, so it may belong to another copy's league of the same "
+            "name: it is left where it is."
+        )
+        return False
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        old.rename(cache)  # the same disk: at once
+    except OSError as exc:
+        log(f"This league's replay could not be moved from {old} to {cache.name}: {exc}")
+        return False
+    log(f"This league's replay was moved from {old} to {cache.name} (named after its folder).")
+    return True
 
 
 def run_ppo_learner(args: argparse.Namespace, config: Any, root: Path, log: Console) -> int:
@@ -296,6 +347,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     os.chdir(PROJECT_ROOT)
+    if args.device == "cuda":
+        from tmrl_speedrun.this_pc import ThisPC
+
+        # The card this PC's setup chose and tested, when it has more than one (a learner
+        # started by train_forever has it from there already).
+        ThisPC.load(PROJECT_ROOT).use_card()
     import torch
 
     if args.threads > 0:
@@ -313,20 +370,27 @@ def main(argv: list[str] | None = None) -> int:
         read_learner_state,
         warm_start_rows,
     )
-    from tmrl_speedrun.tracks import apply_track, read_track
+    from tmrl_speedrun.tracks import TRACK_FILE, apply_track, read_track
 
+    # As given, never resolved: the Windows side names the replay's folder from this text.
     root = Path(args.run)
     root.mkdir(parents=True, exist_ok=True)
     log = Console(root / LEARNER_LOG_FILE)
     try:
         config = load_config(PROJECT_ROOT / args.config)
-        # The map's kill blocks go with the finished laps the learner keeps, so laps kept
-        # before a block changed are not taken back (a league without a track has none).
+        # The map's kill blocks go with the finished laps the learner keeps and with its saved
+        # replay, so that neither is taken back after a block changed (a league without a
+        # track has none). Read from the track's record, which the league's main process
+        # has just brought up to date with the game, the same way in WSL as on Windows. The
+        # record's own file goes with them: a save from before blocks were kept with it is
+        # judged by whether it is newer than the record (``SharedLearner.track_record``).
         kill_blocks: tuple[Any, ...] = ()
+        track_record: Path | None = None
         if args.track:
             track = read_track(PROJECT_ROOT / "tracks", args.track)
             config = apply_track(config, track)
             kill_blocks = tuple(track.kill_blocks)
+            track_record = PROJECT_ROOT / "tracks" / args.track / TRACK_FILE
         if args.device == "cuda" and not torch.cuda.is_available():
             log(
                 "The graphics card is not available to PyTorch here. On Windows that needs an "
@@ -381,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
             method_settings=method_settings,
             log=log,
             kill_blocks=kill_blocks,
+            track_record=track_record,
         )
         where = torch.cuda.get_device_name(0) if args.device == "cuda" else "the CPU"
         replay_cache = replay_cache_for(root, args.replay_cache)
@@ -397,6 +462,11 @@ def main(argv: list[str] | None = None) -> int:
         # The newest save, or the one before it when the newest will not load.
         state = read_learner_state(root, log)
         if state is not None:
+            old = replay_kept_by_name(root, args.replay_cache)
+            if old is not None:
+                take_over_replay_kept_by_name(
+                    old, replay_cache, str(state.get("state_id", "")), log
+                )
             exact, kept = learner.restore(state, replay_cache)
             if kept < min(WARM_START_ROWS, capacity):
                 # Too little to learn from safely yet: wait for the cars to add to it.

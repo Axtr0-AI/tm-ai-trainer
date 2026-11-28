@@ -138,7 +138,12 @@ So in a gym, lap `n` of a test block starts with `n` ticks of no input
   league compares between cars. The champion's laps are driven once and remembered until
   the champion changes, so a test usually costs only the candidate's laps.
 - League cars only compare times measured the same way: the board records the protocol
-  (`start_variants_v1x<laps>`), and a champion timed another way is simply replaced.
+  (`start_variants_v1x<laps>`), and a champion timed another way is simply replaced. On a
+  map whose race limit is over 2 minutes, a lap that does not finish scores that limit
+  instead of 120 s, and the protocol says so (`..._nf<ms>`). The record board (the fastest
+  driver from the real start, an Advanced option) has its own protocol,
+  `standard_start_v1`: its time is one lap from the real start, whatever the number of
+  test laps.
 
 The fastest single lap any car has driven is still kept as `best-lap-inputs.txt`. Expect a
 champion's averaged time to be slower than its luckiest lap. One test lap per driver
@@ -459,8 +464,14 @@ Two things make such a start safe:
 
 Stopping and starting: the learner saves its networks and optimizers every two minutes and
 when it stops, and at a clean stop it also writes its replay to its own side's disk (in WSL:
-`~/tmrl-runs/shared-learner/<run>/`, because gigabytes through the shared folder take
-minutes). The next start takes all of it back and learns on at once. Without that the
+`~/tmrl-runs/shared-learner/<run>-<10 hex digits>/`, because gigabytes through the shared
+folder take minutes). Since version 0.5.1 the folder is named after the league's whole
+folder (`wsl_replay_cache.py`: the run's name and the start of the SHA-256 of its folder as
+WSL sees it), so two copies of the trainer with a league of the same name never read, clear
+or end each other's; up to 0.5 it was `<run>/` alone. Such an old folder is moved to the
+new name at the league's next start if it was saved with the learner's own saved state,
+and left where it is (with a line in the learner's log) if not, since it may be another
+copy's. The next start takes all of it back and learns on at once. Without that the
 learner came back with an empty replay and fresh optimizers, and in the first session after
 such a restart its driver tested 1.4 to 1.6 s slower for about a minute before recovering.
 If the learner is ended from outside (the PC sleeping), only the last two-minute save

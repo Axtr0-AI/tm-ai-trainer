@@ -1542,6 +1542,29 @@ def _live_training_succeeded(summary: LiveTrainingSummary) -> bool:
     )
 
 
+def require_safe_checkpoint(path: Path) -> None:
+    """Refuse a checkpoint that does not load with the restricted loader (safe_load.py).
+
+    The live trainer reads its resume file with full pickle (training.py, which is kept as
+    it is), and a pickle can run code the moment it is opened. A file this trainer saved
+    holds only data and loads here; anything else is refused before the controller, the
+    game or the file's own contents are touched.
+    """
+
+    from tmrl_speedrun.safe_load import load_state
+
+    source = path.expanduser().resolve()
+    if not source.is_file():
+        raise ValueError(f"--resume-checkpoint {path} is not a file")
+    try:
+        load_state(source)
+    except Exception as exc:  # torch raises many kinds for a refused or broken file
+        raise ValueError(
+            f"--resume-checkpoint {path} does not load as plain saved data "
+            f"({type(exc).__name__}: {exc}); only a checkpoint this trainer wrote is taken"
+        ) from None
+
+
 def command_live_train(args: argparse.Namespace) -> int:
     """Run explicitly acknowledged bounded fresh or exact-state continued live SAC."""
 
@@ -1562,6 +1585,8 @@ def command_live_train(args: argparse.Namespace) -> int:
         raise ValueError("continue live-train requires replay.save_on_checkpoint=true")
     if not config.action.require_trackmania_foreground:
         raise ValueError("live-train requires action.require_trackmania_foreground=true")
+    if resume_checkpoint is not None:
+        require_safe_checkpoint(Path(resume_checkpoint))
 
     steps = int(args.steps)
     episodes = int(args.episodes) if args.episodes is not None else None

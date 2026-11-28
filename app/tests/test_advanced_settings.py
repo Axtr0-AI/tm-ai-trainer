@@ -831,6 +831,15 @@ def test_what_iqn_cannot_do_is_refused_before_anything_starts(
 
 
 def test_an_iqn_league_continues_only_as_iqn(runs: Path, iqn_league: str) -> None:
+    from tmrl_speedrun.algorithms.iqn import IQNSettings, write_settings_file
+
+    # Made with linesight-v2's mini race, its network reads a clock a new IQN league's
+    # settings (no mini race) would always give as 0: it cannot be continued (0.5.1).
+    frozen = panel.RUNS_ROOT / iqn_league / "iqn-settings.json"
+    with pytest.raises(ValueError, match="mini_race_steps 140 there, 0 here"):
+        _new(new_run_backend="league_gpu", new_run_source=iqn_league, new_run_method="iqn")
+    # Made with the settings a new IQN league gets, it is continued.
+    write_settings_file(frozen, IQNSettings.from_toml(IQN_SETTINGS))
     onward = _new(new_run_backend="league_gpu", new_run_source=iqn_league, new_run_method="iqn")
     assert onward[-2:] == ["--source-run", iqn_league] and "--learner-method" in onward
     assert _parsed(onward).learner_method == "iqn"

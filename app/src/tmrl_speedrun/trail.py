@@ -192,24 +192,35 @@ NEW_CELL_M = 10.0
 # is looser than a driven-lap track's was; the two bonuses are what tell a car that a
 # checkpoint or the finish is worth reaching, wherever beside the trail it is.
 EXPLORE_FALL_BELOW_M = 15.0
-# The longest race. Up to download 0.5 it was 60 s, for good: a no-lap track never gets a
-# lap of its own to set a limit from, and a track's limit beats the panel's "Longest race".
-# On a map whose best lap is near a minute no race could ever finish, and self-found first
-# laps were 1.2 to 2.3 times the map's best (code check of 2026-11-27, item 5). It is now
-# twice that, and no more, for two reasons:
-# - a test lap that does not finish is scored as 120 s (``forever_training``'s
-#   ``NONFINISH_SCORE_MS``). A finished lap any longer would rank BELOW a lap that never
-#   finishes, so a league could never promote its first champion while its laps took
-#   120-180 s, and might even roll back to a driver that cannot finish;
-# - a longer limit is not free on short maps. Only some races that go nowhere are ended
-#   sooner: past the trail's end by the time allowed there (``frontier_seconds``), and
-#   anywhere by the stuck rule, which needs the car to make no progress AND be slow. A car
-#   that keeps its speed without getting anywhere (circling or rocking near the start, or
-#   driving back and forth on the trail) is ended only by this limit, and a fresh league's
-#   cars have sat near the start for whole races (docs/MAPS.md).
-# Tracks made before keep the 60 s they were made with: the limit is part of every run's
-# config, and a run whose config changed refuses to resume.
+# How long a race lasts. Up to download 0.5 it was 60 s, for good: a no-lap track never gets
+# a lap of its own to set a limit from, and a track's limit beats the panel's "Longest
+# race". On a map whose best lap is near a minute no race could ever finish, and self-found
+# first laps were 1.2 to 2.3 times the map's best (code check of 2026-11-27, item 5). It was
+# then made 120 s (EXPLORE_TIMEOUT_S), and no more, because a longer limit is not free on
+# short maps: only some races that go nowhere are ended sooner, past the trail's end by the
+# time allowed there (``frontier_seconds``), and anywhere by the stuck rule, which needs the
+# car to make no progress AND be slow. A car that keeps its speed without getting anywhere
+# (circling or rocking near the start, or driving back and forth on the trail) is ended
+# only by the limit, and a fresh league's cars have sat near the start for whole races
+# (docs/MAPS.md).
+# But on a map whose way round takes more than about two minutes no race could ever reach
+# the finish. So a track made now has a far higher limit, EXPLORE_CAP_S, in its record (the
+# gym's own limit, and what a test lap that does not finish scores: forever_training's
+# ``nonfinish_score_ms``, worse than any finish), and each car ends its races itself at a
+# limit that grows with the line it drives (``race_limit_s``): 120 s while that line takes
+# under about a minute, as before, and longer as the trail does, with no step by anyone.
+# Tracks made before keep the limit they were made with (60 or 120 s, and no limit of the
+# cars' own): the limit is part of every run's config, and a run whose config changed
+# refuses to resume.
 EXPLORE_TIMEOUT_S = 120.0
+EXPLORE_CAP_S = 600.0
+# A race may last this many times as long as its line took the race that laid it, plus the
+# time allowed past the line's end, plus this much (and never less than EXPLORE_TIMEOUT_S):
+# a car slower than the trail still gets to its end and beyond.
+RACE_LIMIT_SLACK = 1.5
+RACE_LIMIT_MARGIN_S = 30.0
+# A trail recorded before its race's time was (or the stub) is taken to be driven this fast.
+UNTIMED_TRAIL_MPS = 10.0
 EXPLORE_REWARD = (("checkpoint", 5.0), ("finish", 10.0), ("new_max_progress_per_m", 0.1))
 
 
@@ -609,6 +620,36 @@ def frontier_seconds(stood_still_s: float) -> float:
     return min(FRONTIER_MAX_S, FRONTIER_S + more)
 
 
+def race_limit_s(line_s: float, frontier_s: float, cap_s: float) -> float | None:
+    """When a car of a no-lap league ends a race itself (``None``: it leaves that to the
+    gym's own limit ``cap_s``). ``line_s`` is how long the line the race drives (the trail,
+    or a way) took the race that laid it, and ``frontier_s`` the time allowed past its end.
+
+    A track made before EXPLORE_CAP_S keeps its own limit of 120 s or less, and the cars
+    set none of their own. Otherwise a race may last ``RACE_LIMIT_SLACK`` times its line,
+    the time past its end and ``RACE_LIMIT_MARGIN_S`` more, never under EXPLORE_TIMEOUT_S:
+    on a short map 120 s, as before; on a long one the limit grows as the trail does, up to
+    the gym's own (so a finished lap is always shorter than that, which a lap that does not
+    finish scores in a test)."""
+
+    if not cap_s > EXPLORE_TIMEOUT_S:
+        return None
+    limit = max(
+        EXPLORE_TIMEOUT_S,
+        RACE_LIMIT_SLACK * max(0.0, line_s) + max(0.0, frontier_s) + RACE_LIMIT_MARGIN_S,
+    )
+    return None if limit >= cap_s else limit
+
+
+def trail_seconds(state: TrailState | None, length_m: float) -> float:
+    """How long the trail took the race that laid it: as recorded, or for a trail recorded
+    without it (or the stub), its length at UNTIMED_TRAIL_MPS."""
+
+    if state is not None and state.race_s is not None:
+        return state.race_s
+    return max(0.0, length_m) / UNTIMED_TRAIL_MPS
+
+
 @dataclass(frozen=True, slots=True)
 class Drive:
     """One race as its environment saw it: the start and the state after every decision."""
@@ -629,6 +670,8 @@ class Candidate:
     key: TrailKey
     points: FloatArray
     labels: IntArray
+    # How long the race took to the line's end (its finish time for a finished lap).
+    race_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,6 +688,9 @@ class TrailState:
     # ask), for ``trail_disproves_order``. ``None`` for a trail laid before this was
     # recorded, the stub, or a race that went round more than once.
     sequence: tuple[int, ...] | None = None
+    # How long its line took the race that laid it, for the cars' own race limit
+    # (``race_limit_s``). ``None`` for a trail laid before this was recorded, and the stub.
+    race_s: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -655,12 +701,14 @@ class TrailState:
             "by": self.by,
             "at_utc": self.at_utc,
             **({} if self.sequence is None else {"sequence": list(self.sequence)}),
+            **({} if self.race_s is None else {"race_s": round(self.race_s, 3)}),
         }
 
     @classmethod
     def from_json(cls, raw: Any) -> TrailState:
         if not isinstance(raw, dict):
             raise ValueError("a trail record must be an object")
+        race_s = raw.get("race_s")
         return cls(
             version=int(raw["version"]),
             key=TrailKey.from_json(raw.get("worth")),
@@ -668,6 +716,14 @@ class TrailState:
             by=str(raw.get("by", "")),
             at_utc=str(raw.get("at_utc", "")),
             sequence=_groups_from(raw.get("sequence")),
+            race_s=(
+                float(race_s)
+                if isinstance(race_s, (int, float))
+                and not isinstance(race_s, bool)
+                and math.isfinite(race_s)
+                and race_s >= 0
+                else None
+            ),
         )
 
 
@@ -782,6 +838,7 @@ def build_candidate(
                 finish_target=positions[-1] if keeps_crossing else None,
             )
             key = TrailKey(True, int(checkpoints.max()), 0.0, int(drive.finish_ms))
+            race_s = round(int(drive.finish_ms) / 1000, 3)
         else:
             end = usable_end(drive)
             if end is None:
@@ -803,10 +860,11 @@ def build_candidate(
             tail_m = float(along[-1] - along[int(np.argmax(labels == taken))])
             gap_m = math.inf if drive.gaps is None else float(drive.gaps[end])
             key = TrailKey(False, taken, tail_m, None, gap_m)
+            race_s = round(end * drive.period_s, 3)  # sample ``end`` came after ``end`` decisions
         Centerline(points, labels)  # the same checks a car's environment will make
     except (TrackError, CenterlineError):
         return None
-    return Candidate(key, points, labels)
+    return Candidate(key, points, labels, race_s)
 
 
 # --------------------------------------------------------------------------------------
@@ -926,6 +984,7 @@ def adopt(
             by=by,
             at_utc=datetime.now(UTC).isoformat(timespec="seconds"),
             sequence=None if sequence is None else tuple(int(group) for group in sequence),
+            race_s=candidate.race_s,
         )
         _write_json(folder / TRAIL_FILE, state.to_json())
         with (folder / TRAIL_LOG_FILE).open("a", encoding="utf-8", newline="\n") as handle:
@@ -1226,7 +1285,9 @@ def add_explore_track(
         map_uid=map_uid,
         centerline=line_path.resolve().relative_to(project_root.resolve()).as_posix(),
         length_m=SEED_LENGTH_M,
-        episode_timeout_s=EXPLORE_TIMEOUT_S,
+        # The gym's limit: far above any race on a short map, which the cars end themselves
+        # (``race_limit_s``), so that one on a long map can reach the finish.
+        episode_timeout_s=EXPLORE_CAP_S,
         source=EXPLORE_SOURCE,
         downloaded=downloaded,
         fall_below_m=EXPLORE_FALL_BELOW_M,

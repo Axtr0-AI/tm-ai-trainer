@@ -190,6 +190,10 @@ class ExploreEnvironment(TickGymEnvironment):
         self.trail_dir = Path(config.progress.centerline_path).parent
         self.trail_fall_below_m = fall_below_m
         self.frontier_limit_steps = max(1, round(trail.FRONTIER_S / self.period_s))
+        # When this car ends the race being driven (``trail.race_limit_s``): ``None`` on a
+        # track made before EXPLORE_CAP_S, whose gym limit of 120 s or less is the one.
+        self.race_limit_ms: int | None = None
+        self._limit_said_s: float | None = None
         self.air_limit_steps = max(1, round(trail.AIR_FALL_S / self.period_s))
         self.missed_grace_steps = max(1, round(trail.MISSED_S / self.period_s))
         self.adopted = 0  # trails this car has laid
@@ -240,6 +244,8 @@ class ExploreEnvironment(TickGymEnvironment):
         self._race_cells: set[str] = set()  # patches this race has been paid for
         self._paid_cells = 0
         self._gates = self._gates_of(self.centerline)
+        # Whether this race began from a later start is the base class's ``_delayed_start``
+        # (set by ``delay_start``, cleared by ``reset``).
         self._born_s = time.time()
         self._keep_order = True
         # Whether the trail as it stands shows the road's known order of the checkpoints
@@ -317,6 +323,12 @@ class ExploreEnvironment(TickGymEnvironment):
 
     def delay_start(self, ticks: int) -> ResetResult:
         result = super().delay_start(ticks)
+        # A test lap starts late (a start variant, ``ForeverTrainer._drive_lap``): its first
+        # ticks are driven with the controls let go, which no driver chose. Such a race
+        # (the base class's ``_delayed_start``, until the next reset) neither becomes the
+        # trail nor adds ways (``_weigh``, ``_file_ways``), as a race taken up at a saved
+        # point does not: the trail and the ways are what the other cars follow, and no
+        # input forced on a car may shape them. Nor is it kept as the fastest lap.
         self._begin(result)
         return result
 
@@ -522,6 +534,7 @@ class ExploreEnvironment(TickGymEnvironment):
         self.frontier_limit_steps = max(
             1, round(trail.frontier_seconds(stood_still_s) / self.period_s)
         )
+        self._set_race_limit()
         # A known order of the checkpoints is kept to, unless the trail itself has not
         # moved for a long time while this car was driving (the order may be wrong) ...
         moved_s = max(self._born_s, (self._trail_stamp or 0) / 1e9)
@@ -544,6 +557,31 @@ class ExploreEnvironment(TickGymEnvironment):
         standing = self._trail_state
         if standing is not None and standing.key.finished:
             self._keep_order = False
+
+    def _set_race_limit(self) -> None:
+        """When this race is ended for time (``trail.race_limit_s``): from how long the line
+        it drives took the race that laid it (a way's decisions, or the trail's recorded
+        time), and the time allowed past that line's end."""
+
+        line_s = trail.trail_seconds(self._trail_state, self._trail_line.total_length_m)
+        ways = self._ways
+        if self._way and ways is not None and self._way in ways.cells:
+            line_s = int(ways.cells[self._way][2]) * self.period_s
+        limit_s = trail.race_limit_s(
+            line_s,
+            self.frontier_limit_steps * self.period_s,
+            float(self.config.episode.timeout_s),
+        )
+        self.race_limit_ms = None if limit_s is None else round(limit_s * 1000)
+        if limit_s is not None and limit_s > trail.EXPLORE_TIMEOUT_S:
+            shown = 10.0 * math.ceil(limit_s / 10.0)
+            if shown != self._limit_said_s:
+                self._limit_said_s = shown
+                self.log(
+                    f"Races on this line last up to about {shown:.0f} s: it took {line_s:.0f} s "
+                    "to drive, and the time past its end is added (the track's own limit is "
+                    f"{self.config.episode.timeout_s:.0f} s)."
+                )
 
     def _taken_ids(self) -> set[int] | None:
         """The ids of the waypoints the simulator says this race has passed; ``None``
@@ -632,6 +670,12 @@ class ExploreEnvironment(TickGymEnvironment):
             and result.projection.vertical_offset_m < -self.trail_fall_below_m
         ):
             result = self._fell_below_route(result)
+        if (
+            self.race_limit_ms is not None
+            and not (result.terminated or result.truncated)
+            and int(result.frame.race_time_ms) >= self.race_limit_ms
+        ):
+            result = self._race_time_up(result)
         if self._on_ground:
             self._air_from = result.frame.position
         if result.terminated or result.truncated:
@@ -838,6 +882,16 @@ class ExploreEnvironment(TickGymEnvironment):
             result, terminated=False, truncated=True, reason="episode_timeout"
         )
 
+    def _race_time_up(self, result: EnvironmentStep) -> EnvironmentStep:
+        """End a race that has had its time (``race_limit_ms``), as the gym's limit would:
+        on a short map at 120 s, as the track's own limit did before."""
+
+        result.info["needs_reset"] = True
+        result.info["race_time_up"] = True
+        return dataclasses.replace(
+            result, terminated=False, truncated=True, reason="episode_timeout"
+        )
+
     # ----------------------------------------------------------------------------------
     # The trail
     # ----------------------------------------------------------------------------------
@@ -845,7 +899,8 @@ class ExploreEnvironment(TickGymEnvironment):
     def _weigh(self, result: EnvironmentStep) -> None:
         """Make the race that just ended the trail, if it got further than the trail."""
 
-        if self._from_saved_point or self._count < 2:
+        # Not a race taken up at a saved point, nor one from a later start (``delay_start``).
+        if self._from_saved_point or self._delayed_start or self._count < 2:
             return
         if result.info.get("wrong_checkpoint"):
             return
@@ -914,7 +969,8 @@ class ExploreEnvironment(TickGymEnvironment):
         """Add the ground the race that just ended reached to the league's ways; how many
         patches got a way (or a quicker one) from it."""
 
-        if not self.ways_on or self._from_saved_point or self._count < 2:
+        # Not a race taken up at a saved point, nor one from a later start (``delay_start``).
+        if not self.ways_on or self._from_saved_point or self._delayed_start or self._count < 2:
             return 0
         if result.reason == "finish" or result.info.get("wrong_checkpoint"):
             return 0

@@ -658,6 +658,12 @@ def test_what_cannot_work_is_refused_by_the_shared_learner(tmp_path: Path) -> No
         SharedLearner(
             _config(TQC), OBS, tmp_path, method="redq", method_settings=_tiny("redq")
         )
+    # Its own rule waits for learning_starts rows in the replay: a smaller replay would
+    # never let it learn, whatever this learner's own warm-up.
+    for method in METHODS:
+        with pytest.raises(ValueError, match="would never learn"):
+            _shared(tmp_path, method, settings=_tiny(method, learning_starts=2_001))
+        assert _shared(tmp_path, method, settings=_tiny(method, learning_starts=2_000)) is not None
     # A critic warm-up works (only the critics learn), as for QR-SAC.
     learner = _shared(tmp_path, "redq", critic_warmup_updates=3)
     _put(learner, _rows(200))
@@ -921,6 +927,13 @@ def test_a_crossq_or_redq_league_refuses_what_it_cannot_do(
     )
     with pytest.raises(SystemExit, match="shared learner"):
         tool.actor_critic_league_settings(args)
+    # A replay smaller than the rows the method waits for before it learns (5,000 by its
+    # settings file): it would never learn, so the league is refused before it is recorded.
+    args = _league_args(
+        tool, tmp_path, "r", "--learner-method", "crossq", "--learner-replay-rows", "4000"
+    )
+    with pytest.raises(SystemExit, match="would never learn"):
+        tool.create_league(runs / "r", args)
     assert not (runs / "r").exists()  # nothing was written for a refused league
     # The league record knows the methods; an old record reads as QR-SAC.
     spec = SharedLearnerSpec(method="redq", method_config="configs/redq/league.toml")

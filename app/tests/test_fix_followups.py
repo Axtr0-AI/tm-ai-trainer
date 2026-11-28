@@ -329,7 +329,7 @@ def test_a_cut_off_champion_file_is_read_from_the_one_before(
     # The older champion, with the record that belongs to its weights (not the board's).
     state, record = board.load()
     assert float(state["actor"]["w"][0]) == 1.0 and record["member"] == "a"
-    assert record["time_ms"] == 53_000.0 and (board.read() or {})["time_ms"] == 52_900.0
+    assert record["time_ms"] == 53_000.0 and (board.recorded() or {})["time_ms"] == 52_900.0
     said = capsys.readouterr().out  # a car's console
     assert "league-best.pt cannot be used" in said and "read league-best.bak.pt" in said
     assert newest.read_bytes() == b"cut off by a power cut"  # nothing is moved by a reader
@@ -365,6 +365,43 @@ def test_a_cut_off_champion_file_is_read_from_the_one_before(
     monkeypatch.setattr(league, "load_state", held)
     with pytest.raises(PermissionError):
         board.load()
+
+
+def test_a_board_whose_newest_champion_will_not_load_is_beaten_against_the_one_before(
+    tmp_path: Path,
+) -> None:
+    lines: list[str] = []
+    board = league.FileChampionBoard(tmp_path, log=lines.append)
+    assert _publish(board, "a", 53_000.0, 1.0)
+    assert _publish(board, "b", 52_900.0, 2.0)
+    (tmp_path / league.BOARD_STATE_FILE).write_bytes(b"cut off by a power cut")
+    # The record names b (52.9 s), but the cars get a (53.0 s): a's time is the one to beat,
+    # and what a car compares with. Said once.
+    assert (board.recorded() or {})["time_ms"] == 52_900.0
+    for _ in range(3):
+        assert (board.read() or {})["member"] == "a"
+        assert (board.read() or {})["time_ms"] == 53_000.0
+    assert len([line for line in lines if "cannot be loaded" in line]) == 1
+    # Faster than a, slower than b: taken (before, refused for ever). b's time stays in
+    # the record, and the numbers go on from b's.
+    assert _publish(board, "c", 52_950.0, 3.0)
+    record = board.recorded() or {}
+    assert (record["member"], record["sequence"]) == ("c", 3)
+    assert (record["fastest_ever"]["member"], record["fastest_ever"]["time_ms"]) == ("b", 52_900.0)
+    assert float(board.load()[0]["actor"]["w"][0]) == 3.0
+    assert (board.read() or {})["member"] == "c"  # the newest loads again
+    assert not _publish(board, "d", 52_960.0, 4.0)  # slower than c: refused as ever
+    # Kept on while no faster champion comes; gone once one does.
+    assert _publish(board, "e", 52_920.0, 5.0)
+    assert (board.recorded() or {})["fastest_ever"]["member"] == "b"
+    assert _publish(board, "f", 52_800.0, 6.0)
+    assert "fastest_ever" not in (board.recorded() or {})
+    # Neither file loads: the next champion becomes the league's, whatever its time.
+    (tmp_path / league.BOARD_STATE_FILE).write_bytes(b"cut off")
+    league.champion_backup(tmp_path / league.BOARD_STATE_FILE).write_bytes(b"cut off too")
+    assert board.read() is None
+    assert _publish(board, "g", 60_000.0, 7.0)
+    assert (board.recorded() or {})["fastest_ever"]["member"] == "f"
 
 
 def test_the_record_board_reads_the_driver_before_a_cut_off_one(tmp_path: Path) -> None:
@@ -436,7 +473,16 @@ def test_adopting_a_trials_learner_puts_the_leagues_backup_aside(
     shared_learner.write_learner_state(league_root, {"learner": "league, older"})
     shared_learner.write_learner_state(league_root, {"learner": "league"})
     assert load_state(backup) == {"learner": "league, older"}
-    shared_learner.write_learner_state(trial_root, {"learner": "trial"})
+    # The trial's learner, and the champion it timed (handed over as its driver).
+    shared_learner.write_learner_state(
+        trial_root, {"learner": "trial", "actor": {"w": torch.zeros(2)}}
+    )
+    torch.save({"learner": {"actor": {"w": torch.ones(2)}}}, trial_root / auto.BOARD_DRIVER)
+
+    def trial_learner(path: Path) -> bool:
+        saved = load_state(path)
+        return saved["learner"] == "trial" and torch.equal(saved["actor"]["w"], torch.ones(2))
+
     flushed: list[int] = []
     real_fsync = os.fsync
 
@@ -447,7 +493,7 @@ def test_adopting_a_trials_learner_puts_the_leagues_backup_aside(
     monkeypatch.setattr(auto.os, "fsync", fsync)
     aside = auto.adopt(league_root, trial_root, 4)
     assert flushed  # the trial's learner is on the disk before it is the league's
-    assert load_state(state) == {"learner": "trial"} and forgotten == ["lg"]
+    assert trial_learner(state) and forgotten == ["lg"]
     assert aside.name == "learner-state.before-block-4.pt"
     assert load_state(aside) == {"learner": "league"}
     assert not backup.exists()
@@ -455,9 +501,9 @@ def test_adopting_a_trials_learner_puts_the_leagues_backup_aside(
     assert load_state(kept_backup) == {"learner": "league, older"}
     assert not list(league_root.glob("*.new")) and not list(league_root.glob("*.tmp"))
     # The league's learner reads the trial's, and never the learner from before the block.
-    assert shared_learner.read_learner_state(league_root, lambda _line: None) == {
-        "learner": "trial"
-    }
+    assert shared_learner.read_learner_state(league_root, lambda _line: None)["learner"] == (
+        "trial"
+    )
     state.write_bytes(b"cut off")
     with pytest.raises(Exception):  # noqa: B017 - torch raises many kinds for one
         shared_learner.read_learner_state(league_root, lambda _line: None)
@@ -473,7 +519,7 @@ def test_adopting_a_trials_learner_puts_the_leagues_backup_aside(
     other = tmp_path / "runs" / "lg2"
     shared_learner.write_learner_state(other, {"learner": "league 2"})
     auto.adopt(other, trial_root, 1)
-    assert load_state(other / shared_learner.LEARNER_STATE_FILE) == {"learner": "trial"}
+    assert trial_learner(other / shared_learner.LEARNER_STATE_FILE)
     assert not (other / "learner-state.before-block-1.bak.pt").exists()
 
 

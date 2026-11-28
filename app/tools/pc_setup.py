@@ -19,6 +19,7 @@ Runs on plain Python (no packages), because it is what installs them.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import importlib.util
 import json
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from importlib import metadata
 from pathlib import Path
 
@@ -158,20 +160,57 @@ def memory_gb() -> float | None:
 
 
 def nvidia_cards() -> list[tuple[str, float]]:
-    """NVIDIA cards as (name, memory in GB), from the driver's own tool."""
+    """NVIDIA cards as (name, memory in GB), from the driver's own tool, in the order of its
+    index: the PCI bus order, which CUDA also follows when CUDA_DEVICE_ORDER is PCI_BUS_ID.
+    A card's place in the list is so its CUDA index (``on_card``)."""
 
     tool = shutil.which("nvidia-smi")
     if tool is None:
         return []
-    code, text = run([tool, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+    code, text = run([tool, "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"])
     cards = []
-    for line in text.splitlines() if code == 0 else []:
-        name, _, memory = line.rpartition(",")
+    for place, line in enumerate(text.splitlines() if code == 0 else []):
+        index, _, rest = line.partition(",")
+        name, _, memory = rest.rpartition(",")
         try:
-            cards.append((name.strip(), float(memory) / 1024))
+            size = float(memory) / 1024
         except ValueError:
             continue
-    return cards
+        cards.append((int(index) if index.strip().isdigit() else place, name.strip(), size))
+    return [(name, size) for _index, name, size in sorted(cards)]
+
+
+def chosen_nvidia(nvidia: list[tuple[str, float]]) -> int | None:
+    """The NVIDIA card the setup chooses, by its index (its place in ``nvidia_cards``): the
+    one with the most memory, the first of those if two have the same. The PyTorch build is
+    chosen for it, and it is the card the setup tests and the learner trains on."""
+
+    if not nvidia:
+        return None
+    return max(range(len(nvidia)), key=lambda place: (nvidia[place][1], -place))
+
+
+@contextlib.contextmanager
+def on_card(index: int | None) -> Iterator[None]:
+    """Run what is inside (the probe and the test step, each in a Python of its own) on the
+    chosen card: CUDA counts the cards in PCI bus order, as nvidia-smi does, and sees only
+    that one. With no index (one card), or a CUDA_VISIBLE_DEVICES set by the person, nothing
+    changes."""
+
+    if index is None or "CUDA_VISIBLE_DEVICES" in os.environ:
+        yield
+        return
+    before = os.environ.get("CUDA_DEVICE_ORDER")
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(index)
+    try:
+        yield
+    finally:
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        if before is None:
+            os.environ.pop("CUDA_DEVICE_ORDER", None)
+        else:
+            os.environ["CUDA_DEVICE_ORDER"] = before
 
 
 def nvidia_capabilities() -> dict[str, float]:
@@ -248,8 +287,9 @@ def torch_build_for(
     processor's. (On Windows an AMD card works only through WSL, by hand.) ``capabilities``
     holds the cards' compute capabilities by name, where the driver told them."""
 
-    if nvidia:
-        name = max(nvidia, key=lambda card: card[1])[0]
+    chosen = chosen_nvidia(nvidia)
+    if chosen is not None:
+        name = nvidia[chosen][0]
         capability = (capabilities or {}).get(name)
         if capability is not None:
             return "cu126" if capability < NEWER_CUDA_FROM else "cu128"
@@ -498,6 +538,13 @@ def main(argv: list[str] | None = None) -> int:
         capability = capabilities.get(name)
         level = f", compute capability {capability:.1f}" if capability is not None else ""
         say(f"  NVIDIA     {name}, {memory:.0f} GB{level}")
+    # With more than one NVIDIA card, one is chosen (the most memory): the PyTorch build is
+    # chosen for it, it is the card tested here, and this-pc.json records it for training.
+    # One set by the person (CUDA_VISIBLE_DEVICES) is theirs: nothing is chosen then.
+    chosen = chosen_nvidia(nvidia)
+    index = chosen if len(nvidia) > 1 and "CUDA_VISIBLE_DEVICES" not in os.environ else None
+    if index is not None:
+        say(f"  Chosen     {nvidia[index][0]} (card {index}, the one with the most memory)")
     if not PYTHON_RANGE[0] <= version <= PYTHON_RANGE[1]:
         say()
         say(f"This is Python {version[0]}.{version[1]}; the trainer needs 3.11, 3.12 or 3.13.")
@@ -513,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         say()
         installed = installed_torch()
         # The card that chose the build (torch_build_for takes the one with the most memory).
-        biggest = max(nvidia, key=lambda found: found[1])[0] if nvidia else ""
+        biggest = nvidia[chosen][0] if chosen is not None else ""
         build = build_to_install(
             wanted, installed, asked=asked, capability=capabilities.get(biggest)
         )
@@ -527,7 +574,8 @@ def main(argv: list[str] | None = None) -> int:
         if not install(build, installed):
             return 1
     say()
-    facts = loaded()
+    with on_card(index):
+        facts = loaded()
     if facts is None:
         say("The trainer's packages are not installed (or do not load) in this folder yet.")
         if args.check:
@@ -538,7 +586,8 @@ def main(argv: list[str] | None = None) -> int:
     amd = [name for name in cards if is_amd(name)]
     # "Available" is not enough: a tiny training step must run on the card (CARD_TRY).
     card_name = str(facts["card_name"]) if facts["card"] else ""
-    verdict, problem = card_check() if facts["card"] else (CARD_FAILS, "")
+    with on_card(index):
+        verdict, problem = card_check() if facts["card"] else (CARD_FAILS, "")
     # A card that could not be tested now (busy with a league, say) stays where the last
     # setup put the learner, if that was on this card: the card worked then.
     kept = verdict == CARD_UNCLEAR and learner_was_on(card_name)
@@ -597,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
             "kind": "this_pc_v1", "gpu_learner": learner, "wsl_distro": args.wsl_distro,
             "cars": cars, "card": card,
         }  # fmt: skip
+        if index is not None and learner == "here":
+            record["cuda_index"] = index  # the card tested: training uses the same one
         fresh = THIS_PC_FILE.with_name(THIS_PC_FILE.name + ".new")
         fresh.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         fresh.replace(THIS_PC_FILE)

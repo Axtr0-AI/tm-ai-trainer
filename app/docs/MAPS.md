@@ -281,6 +281,19 @@ league's learner does not go back to its random "no champion yet" setting for th
 Checked by tests and on a copy of the Vacanza league's files (36 files moved, 10 cars
 told); not yet seen through a real restart.
 
+**A GPU league's saved rows (2026-11-28).** The shared learner saves the map's kill blocks
+with its kept finished laps and with its replay. The kept laps are left out when a block was
+added, moved or resized; the replay after any change, a block taken away included, as it
+holds races that ended in the old blocks. The learner then starts with an empty replay and
+waits for fresh rows before it learns again, as after any restart with few rows. Rows saved
+before the blocks went with them (by version 0.5) are taken back on a map with blocks only
+if they were saved after the track's record (`track.json`, where the league copies blocks
+moved in the game before the learner starts) was last written, and left out otherwise;
+either way the learner's log says so, and their next save records the blocks. An update of
+the trainer rewrites the record of a track that comes with it, so on such a track with
+blocks the first start after the update leaves them out. On a map with no blocks they are
+taken back as before. Checked by tests only.
+
 The simulator also now keeps the path of a run's fastest lap (`best-lap-path.csv`, the
 car's position at each decision), which is what the editor draws in orange.
 

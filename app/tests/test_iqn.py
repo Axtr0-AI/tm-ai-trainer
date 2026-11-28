@@ -449,6 +449,23 @@ def test_the_target_network_trails_the_online_one() -> None:
     assert learner.next_target_update == 128
 
 
+def test_a_batch_larger_than_the_target_interval_moves_the_target_for_every_interval() -> None:
+    # A batch of 32 every 8 samples crosses four intervals per update: four soft steps of
+    # 0.5 leave the target 1/16 of the way from where it was, not a half.
+    learner = IQNLearner(4, _tiny(target_every_samples=8, target_soft_tau=0.5, batch_size=32))
+    before = [parameter.clone() for parameter in learner.target_critic.parameters()]
+    rng = np.random.default_rng(1)
+    batch = _batch(
+        rng.normal(size=(32, 4)), learner.actions.commands[np.zeros(32, int)], np.ones(32)
+    )
+    learner.update(batch)
+    for old, target, online in zip(
+        before, learner.target_critic.parameters(), learner.actor.parameters(), strict=True
+    ):
+        assert torch.allclose(target, old / 16 + online * 15 / 16, atol=1e-6)
+    assert learner.next_target_update == 40  # the next interval after the 32 used
+
+
 # --------------------------------------------------------------------------------------
 # The driver
 # --------------------------------------------------------------------------------------
@@ -1084,6 +1101,55 @@ def test_the_trainer_creates_and_starts_an_iqn_league(
         tool.create_league(runs / "plain-b", plain)
 
 
+def test_an_iqn_league_continues_only_a_network_built_and_read_as_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tmrl_speedrun.algorithms.iqn import network_differences, write_settings_file
+
+    tool = _league_tool(tmp_path, monkeypatch, "train_forever_iqn_continue")
+    runs = tmp_path / "runs"
+    first = _league_args(
+        tool, tmp_path, "iqn", "--learner-method", "iqn", "--league-config", str(CARS_RECIPE)
+    )
+    tool.create_league(runs / "iqn", first)
+    (runs / "iqn" / shared_learner.LEARNER_STATE_FILE).write_bytes(b"learner")
+    base = IQNSettings.from_toml(LINESIGHT)
+
+    def onward(run: str, settings: IQNSettings) -> Any:
+        file = tmp_path / f"{run}.json"
+        write_settings_file(file, settings)
+        args = _league_args(
+            tool, tmp_path, run, "--learner-method", "iqn", "--league-config", str(CARS_RECIPE),
+            "--iqn-config", str(file),
+        )  # fmt: skip
+        args.fresh, args.source_run = False, "iqn"
+        return args
+
+    # What only learning reads may differ (here the discount and the learning rate) ...
+    looser = dataclasses.replace(base, gamma_schedule=((0, 0.995),), lr_schedule=((0, 5e-4),))
+    assert tool.create_league(runs / "iqn-b", onward("iqn-b", looser)).source_run == "iqn"
+    # ... but not what builds the network or what its inputs and outputs mean: refused in
+    # words, before anything of the new league is written.
+    for change, words in (
+        ({"noisy_nets": True}, "noisy_nets off there, on here"),  # Rainbow from IQN
+        ({"steering_levels": 5}, "steering_levels 3 there, 5 here"),
+        ({"torso_sizes": (512, 512)}, "torso_sizes 256 x 256 there, 512 x 512 here"),
+        ({"embedding_dim": 32}, "embedding_dim 64 there, 32 here"),
+        ({"dueling": False, "head_hidden": 256}, "dueling on there, off here"),
+        ({"mini_race_steps": 0}, "mini_race_steps 140 there, 0 here"),
+    ):
+        other = dataclasses.replace(base, **change)
+        with pytest.raises(SystemExit, match=words) as refused:
+            tool.create_league(runs / "iqn-c", onward("iqn-c", other))
+        assert "start from scratch (--fresh)" in str(refused.value)
+        assert not (runs / "iqn-c").exists()
+    assert network_differences(base, base) == []
+    # From scratch nothing is compared.
+    fresh = onward("iqn-d", dataclasses.replace(base, noisy_nets=True))
+    fresh.fresh = True
+    assert tool.create_league(runs / "iqn-d", fresh).source_run is None
+
+
 def test_an_iqn_league_refuses_what_it_cannot_do(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1096,6 +1162,9 @@ def test_an_iqn_league_refuses_what_it_cannot_do(
         (["--learner-practice"], "--learner-practice"),
         (["--learner-critic-warmup", "100"], "--learner-critic-warmup"),
         (["--gym-network", "simba-v1"], "--gym-network"),
+        # Its batch and replay size are its settings': left out without a word before.
+        (["--learner-batch", "8192"], "batch and the replay size in its settings"),
+        (["--learner-replay-rows", "500000"], "would be left out: --learner-replay-rows"),
     ):
         args = _league_args(tool, tmp_path, "r", "--learner-method", "iqn", *recipe, *extra)
         with pytest.raises(SystemExit, match=words):

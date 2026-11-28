@@ -544,6 +544,43 @@ def write_settings_file(path: Path, settings: IQNSettings) -> None:
     temporary.replace(path)
 
 
+# The settings that make a saved Q-network what it is: its shape (the actions, the torso's
+# layers, the cosine count of the quantile embedding, the head's hidden layer, the dueling
+# head, noisy layers; ``IQNNetwork``, where load_state_dict refuses any change) and what its
+# inputs and outputs mean (the order of the actions; the mini-race clock it reads, scaled by
+# mini_race_steps, or always 0 without one). A learner goes on from a network saved under
+# other settings (load_weights) only where all of these agree; the others (discount,
+# learning rate, exploration, replay) may change between leagues.
+NETWORK_SETTINGS = (
+    "steering_levels",
+    "both_pedals",
+    "torso_sizes",
+    "embedding_dim",
+    "head_hidden",
+    "dueling",
+    "noisy_nets",
+    "mini_race_steps",
+)
+
+
+def network_differences(saved: IQNSettings, wanted: IQNSettings) -> list[str]:
+    """How ``wanted`` would build or read a network saved under ``saved`` otherwise, in
+    words (``NETWORK_SETTINGS``); empty when a learner of ``wanted`` can go on from it."""
+
+    def shown(value: Any) -> str:
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        if isinstance(value, tuple):
+            return " x ".join(str(item) for item in value)
+        return str(value)
+
+    return [
+        f"{name} {shown(getattr(saved, name))} there, {shown(getattr(wanted, name))} here"
+        for name in NETWORK_SETTINGS
+        if getattr(saved, name) != getattr(wanted, name)
+    ]
+
+
 def settings_in(saved: Any) -> IQNSettings | None:
     """The IQN settings a saved driver carries: a league's ``league-best.pt``, a car's
     ``champion-actor.pt`` or trainer state, or a learner's ``learner-state.pt``. ``None``
@@ -1359,8 +1396,13 @@ class IQNLearner:
         self.updates += 1
         self.samples_used += size
         if self.samples_used >= self.next_target_update:
-            self.next_target_update += s.target_every_samples
-            self.soft_update_target()
+            # One update can cross more than one target interval (a batch larger than
+            # target_every_samples): each crossed interval counts. k soft steps toward the
+            # same weights are one step of 1 - (1 - tau)^k, so the target moves at the
+            # rate the settings ask for, whatever the batch.
+            crossed = 1 + (self.samples_used - self.next_target_update) // s.target_every_samples
+            self.next_target_update += crossed * s.target_every_samples
+            self.soft_update_target(steps=crossed)
 
         with torch.no_grad():
             self._sums += torch.stack(
@@ -1378,13 +1420,15 @@ class IQNLearner:
             self.last_metrics = self._read_metrics(learning_rate, gamma)
         return self.last_metrics
 
-    def soft_update_target(self) -> None:
+    def soft_update_target(self, steps: int = 1) -> None:
+        """Move the target network ``steps`` soft steps toward the online one (in one go:
+        the online weights do not change in between)."""
+
         torch = self.torch
+        tau = 1.0 - (1.0 - self.settings.target_soft_tau) ** max(1, int(steps))
         with torch.no_grad():
             targets = list(self.target_critic.parameters())
-            torch._foreach_lerp_(
-                targets, list(self.actor.parameters()), self.settings.target_soft_tau
-            )
+            torch._foreach_lerp_(targets, list(self.actor.parameters()), tau)
 
     def _read_metrics(self, learning_rate: float, gamma: float) -> IQNMetrics:
         """Average the summed numbers (one wait for the graphics card) and start again."""

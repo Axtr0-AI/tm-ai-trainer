@@ -1,5 +1,26 @@
 # What's new
 
+## 0.5.2 (2026-11-28)
+- Long maps: a test lap that does not finish now scores the run's own race limit (at least 2 minutes), so a car that crashes no longer ranks ahead of one that finishes. The panel, the Maps page and the website show times over two minutes.
+- Long maps added with no lap: races grow longer as the trail grows, up to 10 minutes, so the AI can reach the finish on its own (short maps still end races at 2 minutes). A finished lap of any length goes to the learner whole.
+- A league whose learner stops by itself now says it ended with an error, instead of looking like it finished. One stopped to save disk space or to end a frozen learner says it can be carried on.
+- Kill blocks: the automatic block step hands over exactly the driver it timed, removes only the trial runs it made itself, and always ends when you stop it.
+- After a map's kill blocks change, old records are put aside in a safe order, and a car that learns by itself leaves out a replay driven under other blocks.
+- Champions and records: a damaged newest champion file no longer leaves the board stuck, the record board has its own test protocol, and a test lap from a delayed start is no longer saved as the fastest training lap.
+- The Maps page matches each run to its map by the map's id, so two maps whose files have the same name no longer share times, laps or copied inputs.
+- Fine-tuning no longer crashes when only the driver itself finishes from the standard start, and a stop or power cut while it saves can no longer break its resume file.
+- Updates hold their lock from before the download until they have cleaned up, install exactly the file whose signature they checked, and refuse to run if your tracks folder is a link to somewhere else.
+- On a PC with more than one NVIDIA card, setup picks, tests and records one card (the one with the most memory), and training uses that same card.
+- Learning methods: an IQN or Rainbow league can only carry on another whose network fits it, large IQN batches move the target network as often as asked, and a CrossQ or REDQ league that could never start learning is refused with an explanation.
+- Unlinking this PC with PANEL_LINK --unlink now also stops a helper that is still running, within about a minute.
+- The older live-game trainer refuses a resume checkpoint that is anything but plain saved data, before opening it.
+
+## 0.5.1 (2026-11-28)
+- Training learns only from laps the AI drove from the real start. Test laps that wait a few ticks before driving are only timed: they no longer go to the learner, and on maps added with no lap they no longer move the trail or the routes the cars follow.
+- After a kill block is added, moved or taken away, the learner leaves out its old saved replay instead of learning from races that ended under the old blocks. The driver and its critics are kept.
+- Two copies of the trainer with a league of the same name no longer share, overwrite or delete each other's saved replay in WSL. Replays saved before are moved over by themselves.
+- Ending a frozen kill-block trial now really ends its learner.
+
 ## 0.5 (2026-11-27)
 - The Maps page shows the fastest lap the AI drove on each map, with buttons to copy its inputs into TICK or open the file.
 - Five more learning methods to try on the Advanced tab, all experimental: IQN (Linesight's), Rainbow (IQN with prioritized replay, noisy nets and double DQN), CrossQ, REDQ and PPO. QR-SAC stays the tested one until longer runs are in.

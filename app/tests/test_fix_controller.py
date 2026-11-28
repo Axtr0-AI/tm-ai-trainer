@@ -207,7 +207,11 @@ def test_a_frozen_learner_stops_the_league_and_is_ended_in_wsl(
     ended: list[Path] = []
     monkeypatch.setattr(tool, "end_wsl_learner", ended.append)
     args = _gpu_league_args(tool, tmp_path, "frozen")
-    assert tool.command_train(args) == 0  # a clean stop, not an error
+    # Not an error, nor done: stopped to be carried on (version 0.5.1), and recorded so.
+    assert tool.command_train(args) == league.EXIT_INTERRUPTED == 75
+    ended_as = league.read_session_end(tmp_path / "runs" / "frozen")
+    assert ended_as is not None and ended_as["state"] == league.SESSION_INTERRUPTED
+    assert ended_as["exit_code"] == 75 and "seems frozen" in ended_as["outcome"]
     text = (runs / "frozen" / "console.log").read_text(encoding="utf-8")
     assert "the shared learner has written nothing for 0 min, so it seems frozen" in text
     assert "Start the league again to go on from its last save" in text
@@ -430,9 +434,14 @@ def test_only_a_stuck_learner_is_ended_and_in_wsl_only_when_it_could_be_seen(
     assert learner.killed and ended == [] and asked == [False]
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="a learner in WSL is only started from Windows (drive letters)"
+)
 def test_a_wsl_learners_replay_is_measured_inside_wsl_by_name(
     tool: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tmrl_speedrun.wsl_replay_cache import wsl_replay_name
+
     calls: list[list[str]] = []
     answer: list[Any] = [subprocess.CompletedProcess([], 0, b"4812345678\ttmrl-runs/x\n", b"")]
 
@@ -444,9 +453,12 @@ def test_a_wsl_learners_replay_is_measured_inside_wsl_by_name(
 
     monkeypatch.setattr(tool.subprocess, "run", run)
     assert tool.wsl_replay_bytes(Path("C:/runs/forever/lg é 2")) == 4_812_345_678
+    # Named after the league's whole folder as WSL sees it, as the learner names it.
+    name = wsl_replay_name("/mnt/c/runs/forever/lg é 2")
+    assert name.startswith("lg é 2-") and len(name) == len("lg é 2-") + 10
     assert calls[0] == [
         "wsl.exe", "-d", tool.WSL_DISTRO, "--cd", "~", "--exec",
-        "du", "-sb", "--", "tmrl-runs/shared-learner/lg é 2",
+        "du", "-sb", "--", f"tmrl-runs/shared-learner/{name}",
     ]  # fmt: skip
     for failed in (
         subprocess.CompletedProcess([], 1, b"", b"du: cannot access"),
@@ -520,7 +532,10 @@ def test_a_league_stops_cleanly_when_its_drive_fills(
     monkeypatch.setattr(tool, "FREE_SPACE_EVERY_S", 0.0)
     readings = iter([25.0, 18.0, 18.0, 9.5])
     monkeypatch.setattr(tool, "lowest_free_space", lambda folders: (runs, next(readings, 9.5)))
-    assert tool.command_train(_gpu_league_args(tool, tmp_path, "filling")) == 0
+    # Stopped to be carried on once there is room (version 0.5.1).
+    assert tool.command_train(_gpu_league_args(tool, tmp_path, "filling")) == 75
+    ended_as = league.read_session_end(runs / "filling")
+    assert ended_as is not None and ended_as["state"] == league.SESSION_INTERRUPTED
     text = (runs / "filling" / "console.log").read_text(encoding="utf-8")
     assert text.count("Low on disk space: only 18.0 GB is free") == 1  # once an hour at most
     assert "only 9.5 GB is free on the drive that holds" in text
@@ -562,7 +577,7 @@ def test_a_league_whose_cars_learn_needs_room_only_for_its_cars_replays(
             "--map", str(_map(tmp_path)), "--fresh",
         ]
     )  # fmt: skip
-    assert tool.command_train(args) == 0
+    assert tool.command_train(args) == league.EXIT_INTERRUPTED  # to be carried on
     text = (runs / "cars" / "console.log").read_text(encoding="utf-8")
     assert "only 5.0 GB is free" in text and "falls below 2.9 GB" in text
     assert "only 2.5 GB is free" in text and "stops while every car can still save" in text
@@ -638,6 +653,51 @@ def test_the_pc_is_kept_awake_for_a_whole_league_run(
     with pytest.raises(SystemExit, match="cannot drive for IQN"):
         tool.command_train(refused)
     assert FakeAwake.stopped == ["stop", "stop"]
+
+
+def test_a_league_tells_by_its_exit_code_and_its_record_how_it_ended(
+    tool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tmrl_speedrun.this_pc import LEARNER_HERE, ThisPC
+
+    runs = tmp_path / "runs"
+    monkeypatch.setattr(tool, "install_stop_handlers", lambda stop, finished: None)
+    monkeypatch.setattr(tool, "LEAGUE_POLL_S", 0.0)
+    monkeypatch.setattr(tool, "THIS_PC", ThisPC(gpu_learner=LEARNER_HERE))
+    # Stopped by its own time limit: completed, with the minutes it trained.
+    monkeypatch.setattr(tool.subprocess, "Popen", Harness(tool, runs).Process)
+    done = _gpu_league_args(tool, tmp_path, "done", "--max-minutes", "0.0001")
+    assert tool.command_train(done) == league.EXIT_COMPLETED == 0
+    ended_as = league.read_session_end(runs / "done")
+    assert ended_as is not None and ended_as["state"] == league.SESSION_COMPLETED
+    assert ended_as["outcome"].startswith("stopped (") and ended_as["minutes"] >= 0.0
+
+    # Its learner ended by itself: nothing asked it to, so the league failed.
+    harness = Harness(tool, runs)
+    plain = harness.Process
+
+    class Crashing(plain):  # type: ignore[misc, valid-type]
+        def poll(self) -> int | None:
+            if self.is_learner and self.returncode is None:
+                self.returncode = 3
+            return super().poll()
+
+    monkeypatch.setattr(tool.subprocess, "Popen", Crashing)
+    assert tool.command_train(_gpu_league_args(tool, tmp_path, "lost")) == 1
+    ended_as = league.read_session_end(runs / "lost")
+    assert ended_as is not None and ended_as["state"] == league.SESSION_FAILED
+    assert ended_as["outcome"] == "error: the shared learner stopped (exit code 3)"
+    status = json.loads((runs / "lost" / STATUS_FILE).read_text(encoding="utf-8"))
+    assert status["note"].startswith("error")  # as the website's helper reads it
+
+    # Refused for too little room to start: to be started again later, not a failure.
+    monkeypatch.setattr(tool, "lowest_free_space", lambda folders: (runs, 1.0))
+    code = tool.main(
+        ["train", "--run-name", "full", "--league-members", "3", "--backend", "tickgym",
+         "--map", str(_map(tmp_path)), "--fresh", "--shared-learner", "cuda"]
+    )  # fmt: skip
+    assert code == league.EXIT_INTERRUPTED and not (runs / "full").exists()
+    assert league.session_state_of(2) == league.session_state_of(None) == league.SESSION_FAILED
 
 
 # --------------------------------------------------------------------------------------
@@ -1140,8 +1200,15 @@ def test_a_new_league_or_run_that_cannot_continue_its_source_is_refused_unmade(
     with pytest.raises(SystemExit, match="sees with lidar"):
         tool.create_league(runs / "iqn-next", parser.parse_args(iqn))
     assert not (runs / "iqn-next").exists()
-    # Asked to match, it is made (from the IQN league's saved learner).
+    # Asked to match, it is made (from the IQN league's saved learner, whose network was made
+    # with the same IQN settings, frozen with it as every IQN league's are).
+    from tmrl_speedrun.algorithms.iqn import IQNSettings, write_settings_file
+
     (runs / "iqn" / "learner-state.pt").write_bytes(b"learner")
+    write_settings_file(
+        runs / "iqn" / "iqn-settings.json",
+        IQNSettings.from_toml(ROOT / "configs" / "iqn" / "linesight.toml"),
+    )
     matching = parser.parse_args([*iqn, "--gym-sight", "rays-v1"])
     assert tool.create_league(runs / "iqn-next", matching).source_run == "iqn"
     # A single headless run: refused before its log, lock or record.

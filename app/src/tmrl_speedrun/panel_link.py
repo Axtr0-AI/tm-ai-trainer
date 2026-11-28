@@ -16,6 +16,7 @@ numbers, series within their point counts, a whole message under 256 KiB.
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import math
 import os
@@ -57,6 +58,11 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # Close codes with which the site says the fault is ours or the link is gone: trying again
 # with the same token and the same messages cannot help.
 FINAL_CLOSE_CODES = frozenset({1003, 1007, 1009})
+# While connected, how often the helper looks whether this PC still keeps its token (it also
+# looks after each command and before each new connection). Forgotten here (``--unlink``),
+# or replaced by a new link, the helper stops: it would otherwise stay linked on its own.
+TOKEN_LOOK_S = 60.0
+UNLINKED_HERE = "unlinked here"
 
 Message = dict[str, Any]
 
@@ -836,6 +842,9 @@ class Link:
     say: Callable[[str], None] = print
     connect: Callable[..., Any] | None = None  # the WebSocket opener; tests pass their own
     sleep: Callable[[float], None] = time.sleep
+    # Where this PC keeps its token (``TokenStore``); with one, the helper stops once the
+    # token kept there is no longer its own (``still_linked``).
+    store: Any = field(default=None, repr=False)
     last_sent: str = field(default="", init=False)
     _recent: list[float] = field(default_factory=list, init=False, repr=False)
 
@@ -845,11 +854,27 @@ class Link:
             socket.send(encode(message))
             self.sleep(SEND_GAP_S)
 
+    def still_linked(self) -> None:
+        """Raise ``LinkError(UNLINKED_HERE)`` when this PC no longer keeps this helper's
+        token: it was forgotten with ``--unlink``, or a new link replaced it."""
+
+        if self.store is None:
+            return
+        kept = self.store.read()
+        if not isinstance(kept, str) or not hmac.compare_digest(
+            kept.encode("utf-8"), self.token.encode("utf-8")
+        ):
+            raise LinkError(UNLINKED_HERE)
+
     def serve(self, socket: Any, until: float | None = None) -> None:
         """One connection, from its opening burst until it breaks (or ``until``)."""
 
         self._send(socket, self.source.everything())
+        next_look = time.monotonic() + TOKEN_LOOK_S
         while until is None or time.monotonic() < until:
+            if time.monotonic() >= next_look:
+                next_look = time.monotonic() + TOKEN_LOOK_S
+                self.still_linked()
             self._send(socket, self.source.changes(time.monotonic()))
             try:
                 raw = socket.recv(timeout=1.0)
@@ -886,6 +911,7 @@ class Link:
                 self.say(f"  -> failed: {type(error).__name__}")
                 answer = [result_message(command.id, False, "The PC could not carry this out.")]
             self._send(socket, answer)
+            self.still_linked()
 
     def run(self, until: float | None = None) -> None:
         """Stay linked until ``until`` (forever when ``None``), Ctrl+C, or the site says
@@ -900,6 +926,7 @@ class Link:
         context = tls_context() if address.startswith("wss:") else None
         delay = 2.0
         while until is None or time.monotonic() < until:
+            self.still_linked()  # before every connection, the first and each one again
             started = time.monotonic()
             try:
                 with opener(
@@ -963,7 +990,28 @@ class History:
         return min(self.champions)[1] if self.champions else None
 
 
-def _take(line: bytes, laps: list[tuple[int, float]], champions: list[tuple[int, float]]) -> None:
+def nonfinish_score_ms(status: Any) -> float:
+    """The score a run gives a lap it did not finish, from its ``status.json``: the larger of
+    two minutes and its race's own limit, so a long map's laps over two minutes still count
+    as finished. Without a usable value, the usual two minutes."""
+
+    value = status.get("nonfinish_score_ms") if isinstance(status, dict) else None
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    ):
+        return float(value)
+    return float(NONFINISH_SCORE_MS)
+
+
+def _take(
+    line: bytes,
+    laps: list[tuple[int, float]],
+    champions: list[tuple[int, float]],
+    nonfinish_ms: float = NONFINISH_SCORE_MS,
+) -> None:
     try:
         event = json.loads(line)
     except ValueError:
@@ -983,16 +1031,20 @@ def _take(line: bytes, laps: list[tuple[int, float]], champions: list[tuple[int,
         if (
             isinstance(lap, int)
             and isinstance(mean, (int, float))
-            and 0 < mean < NONFINISH_SCORE_MS
+            and 0 < mean < nonfinish_ms
             and all(value is not None for value in times)
         ):
             champions.append((lap, mean / 1000))
 
 
-def read_history(path: Path, samples: int = 16000) -> History:
+def read_history(
+    path: Path, samples: int = 16000, *, nonfinish_ms: float = NONFINISH_SCORE_MS
+) -> History:
     """The laps and champion times of a run for its charts. A long run's event log is
     hundreds of megabytes: of such a file an evenly spread sample of lines is read, which
-    is enough for a band and a step line and takes a moment instead of a minute."""
+    is enough for a band and a step line and takes a moment instead of a minute. A test's
+    mean counts as a champion's time below the run's own ``nonfinish_ms``
+    (``nonfinish_score_ms``)."""
 
     laps: list[tuple[int, float]] = []
     champions: list[tuple[int, float]] = []
@@ -1001,12 +1053,12 @@ def read_history(path: Path, samples: int = 16000) -> History:
         with path.open("rb") as handle:
             if size <= WHOLE_FILE_BYTES:
                 for line in handle:
-                    _take(line, laps, champions)
+                    _take(line, laps, champions, nonfinish_ms)
             else:
                 for index in range(samples):
                     handle.seek(int(size * (index + 0.5) / samples))
                     handle.readline()  # the rest of a line begun before this place
-                    _take(handle.readline(), laps, champions)
+                    _take(handle.readline(), laps, champions, nonfinish_ms)
     except OSError:
         pass
     return History(tuple(laps), tuple(champions))

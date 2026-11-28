@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import time
 from collections import deque
@@ -157,6 +158,72 @@ FROZEN_LEARNER_S = 240.0
 # this much later than the one before means the PC was asleep (or the process was held up
 # just as long). The controller's loop passes every half second or so.
 CLOCK_JUMP_S = 60.0
+# How a league's session ended (tools/train_forever.py, ``league_session``), told by the exit
+# code of ``train`` and by SESSION_END_FILE in the league's folder, written as it ends:
+# - completed: it stopped as asked, or by its own time limit or stall rule;
+# - failed: its shared learner or every car ended by itself, or the controller hit an error;
+# - interrupted: it stopped (or would not start) to be carried on later: too little disk
+#   space, or a frozen learner it ended. Starting it again carries it on.
+SESSION_COMPLETED = "completed"
+SESSION_FAILED = "failed"
+SESSION_INTERRUPTED = "interrupted"
+EXIT_COMPLETED = 0
+EXIT_FAILED = 1
+# sysexits' EX_TEMPFAIL ("try again later"). Any code but 0 and this one is a failure, also
+# one a caller does not know (Python's own 1 for a crash, argparse's 2).
+EXIT_INTERRUPTED = 75
+SESSION_EXIT_CODES = {
+    SESSION_COMPLETED: EXIT_COMPLETED,
+    SESSION_FAILED: EXIT_FAILED,
+    SESSION_INTERRUPTED: EXIT_INTERRUPTED,
+}
+SESSION_END_FILE = "session-end.json"
+
+
+def session_state_of(exit_code: int | None) -> str:
+    """What an exit code of ``train_forever.py train`` says about how the session ended."""
+
+    if exit_code == EXIT_COMPLETED:
+        return SESSION_COMPLETED
+    if exit_code == EXIT_INTERRUPTED:
+        return SESSION_INTERRUPTED
+    return SESSION_FAILED
+
+
+def write_session_end(root: Path, state: str, outcome: str, seconds: float | None) -> None:
+    """Record how the league's session that is ending ended (SESSION_END_FILE)."""
+
+    atomic_json(
+        root / SESSION_END_FILE,
+        {
+            "state": state,
+            "exit_code": SESSION_EXIT_CODES[state],
+            "outcome": outcome,
+            # Training time, as its time limit counts it: time the PC slept is left out.
+            "minutes": None if seconds is None else round(seconds / 60, 2),
+            "ended_at": time.time(),
+            "ended_at_utc": _now_utc(),
+        },
+    )
+
+
+def read_session_end(root: Path, *, since: float | None = None) -> dict[str, Any] | None:
+    """How the league's last session ended, as it recorded it; ``None`` if it recorded
+    nothing (a league from before the record, or one that never got that far), or, with
+    ``since`` (a ``time.time()``), nothing written since then."""
+
+    try:
+        record = json.loads((root / SESSION_END_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("state") not in SESSION_EXIT_CODES:
+        return None
+    ended = record.get("ended_at")
+    if since is not None and not (isinstance(ended, (int, float)) and ended >= since):
+        return None
+    return record
+
+
 # How much of the end of each car's event log the league reads when it starts: what the
 # speed shown for the cars is measured over (their last 100 laps; a lap's line is about
 # 1 kB). The whole logs reach gigabytes after a few days, which took 30-50 s and 1 GB of
@@ -179,6 +246,11 @@ def _now_utc() -> str:
     return datetime.now(UTC).isoformat()
 
 
+# A car's name is a folder's name under runs/forever: plain letters, digits, dots, dashes and
+# underscores, and never "." or "..", so a league record can never name a place elsewhere.
+_MEMBER_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
+
 @dataclass(frozen=True, slots=True)
 class LeagueMember:
     name: str
@@ -198,8 +270,11 @@ class LeagueMember:
     def from_json(cls, raw: Any) -> LeagueMember:
         if not isinstance(raw, dict):
             raise ValueError("a league member must be an object")
+        name = raw["name"]
+        if not isinstance(name, str) or not _MEMBER_NAME.fullmatch(name) or name in (".", ".."):
+            raise ValueError(f"{str(name)[:80]!r} is not a car's folder name")
         return cls(
-            name=str(raw["name"]),
+            name=name,
             config=str(raw["config"]),
             seed_offset=int(raw["seed_offset"]),
             alpha_multiplier=float(raw.get("alpha_multiplier", 1.0)),
@@ -690,6 +765,56 @@ def read_champion_file(path: Path, log: Callable[[str], None] = print) -> tuple[
     return backup, older
 
 
+def _file_mark(path: Path) -> tuple[int, int] | None:
+    """(change time, size) of a file, or ``None`` when it is not there."""
+
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+# A car writes its fastest lap's three files one right after another: its inputs, its path
+# and its record (best-lap.json), the record last. Files further apart than this in time are
+# of two laps, one of them still being written.
+LAP_FILES_TOGETHER_S = 5.0
+
+
+def _one_lap_marks(record: Path, *others: Path) -> tuple[tuple[int, int], ...] | None:
+    """The marks of a lap's record and its other files when every one is there and they
+    were written together (``LAP_FILES_TOGETHER_S``); ``None`` otherwise."""
+
+    paths = (record, *others)
+    marks = tuple(mark for mark in map(_file_mark, paths) if mark is not None)
+    if len(marks) != len(paths):
+        return None
+    if any(abs(mark[0] - marks[0][0]) > LAP_FILES_TOGETHER_S * 1e9 for mark in marks[1:]):
+        return None
+    return marks
+
+
+def fastest_before(
+    recorded: dict[str, Any] | None, time_ms: float, protocol: str
+) -> dict[str, Any] | None:
+    """The fastest champion the board has had under ``protocol``, from its record (and what
+    that record kept of an earlier one under ``fastest_ever``), when it was faster than
+    ``time_ms``: a champion published while a faster one could not be loaded must not wipe
+    that faster time from the record. ``None`` when there is none such."""
+
+    if not isinstance(recorded, dict):
+        return None
+    faster = [
+        {key: value for key, value in entry.items() if key != "fastest_ever"}
+        for entry in (recorded.get("fastest_ever"), recorded)
+        if isinstance(entry, dict)
+        and entry.get("protocol") == protocol
+        and isinstance(entry.get("time_ms"), (int, float))
+        and entry["time_ms"] < time_ms
+    ]
+    return min(faster, key=lambda entry: entry["time_ms"]) if faster else None
+
+
 class FileChampionBoard:
     """The league's fastest champion, kept as files in the league folder.
 
@@ -697,15 +822,81 @@ class FileChampionBoard:
     to the weights it loaded even if a faster champion is published meanwhile.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, log: Callable[[str], None] = print) -> None:
         self.root = root
+        self.log = log
+        # Which champion file loads, as last looked (``_loadable``): for the files as they
+        # were then (name, change time, size), so a look costs a stat until one changes.
+        self._looked_at: tuple[Any, ...] | None = None
+        self._loadable_now: tuple[str, dict[str, Any] | None] = ("newest", None)
 
-    def read(self) -> dict[str, Any] | None:
+    def recorded(self) -> dict[str, Any] | None:
+        """The board's record file (league-best.json) as it is: the newest champion's,
+        whether its weights load or not."""
+
         try:
             raw = json.loads((self.root / BOARD_RECORD_FILE).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         return raw if isinstance(raw, dict) else None
+
+    def read(self) -> dict[str, Any] | None:
+        """The record of the champion the league really has: the time a new champion has
+        to beat, and what the cars compare with. That is league-best.json's, unless the
+        newest champion file cannot be loaded: the cars then get the save before it
+        (``read_champion_file``), and its own record stands. Otherwise a damaged champion
+        that was faster than every one after it would keep them all off the board, and the
+        league stuck on a driver nobody can load. ``None``: no champion loads at all."""
+
+        raw = self.recorded()
+        which, record = self._loadable()
+        return raw if which == "newest" else record
+
+    def _loadable(self) -> tuple[str, dict[str, Any] | None]:
+        """("newest", None) when league-best.pt loads (or there is no champion file to
+        load), ("backup", its record) when only the save before it does, ("none", None)
+        when neither does. Said once each time it changes."""
+
+        newest = self.root / BOARD_STATE_FILE
+        backup = champion_backup(newest)
+        marks = tuple(_file_mark(path) for path in (newest, backup))
+        if marks == self._looked_at:
+            return self._loadable_now
+        self._looked_at = marks
+        before = self._loadable_now[0]
+        if marks[0] is None and marks[1] is None:
+            self._loadable_now = ("newest", None)
+            return self._loadable_now
+        try:
+            used, payload = read_champion_file(newest, log=lambda _line: None)
+        except _NOT_A_BROKEN_FILE:
+            # Held by another program, or too little memory: nothing is known of the files.
+            # The record stands as it is, and they are looked at again next time.
+            self._looked_at = None
+            return ("newest", None)
+        except Exception as exc:  # neither loads (torch raises many kinds for a cut-off file)
+            self._loadable_now = ("none", None)
+            if before != "none":
+                self.log(
+                    f"[league] Neither {newest.name} nor the save before it can be loaded "
+                    f"({type(exc).__name__}): the next champion found becomes the league's, "
+                    "whatever its time."
+                )
+            return self._loadable_now
+        if used == newest:
+            self._loadable_now = ("newest", None)
+            return self._loadable_now
+        record = payload.get("record") if isinstance(payload, dict) else None
+        self._loadable_now = ("backup", record if isinstance(record, dict) else None)
+        if before != "backup":
+            time_ms = (record or {}).get("time_ms") if isinstance(record, dict) else None
+            shown = f"{time_ms / 1000:.3f}s" if isinstance(time_ms, (int, float)) else "untimed"
+            self.log(
+                f"[league] {newest.name} cannot be loaded, so the cars get the champion before "
+                f"it ({used.name}, {shown}). Until a new champion is published, that one's time "
+                "is the one to beat; the faster time is kept in the record as fastest_ever."
+            )
+        return self._loadable_now
 
     def load(self) -> tuple[dict[str, Any], dict[str, Any]]:
 
@@ -730,19 +921,25 @@ class FileChampionBoard:
         """
 
         with _locked(self.root / BOARD_LOCK_FILE):
+            # Compared with the champion that really loads (``read``), numbered on from the
+            # newest record, loadable or not.
+            recorded = self.recorded()
             current = self.read()
             best = None if current is None else current.get("time_ms")
             same_protocol = current is not None and current.get("protocol") == protocol
             if same_protocol and isinstance(best, (int, float)) and best <= time_ms:
                 return False
-            record = {
+            record: dict[str, Any] = {
                 "member": member,
                 "time_ms": float(time_ms),
                 "protocol": protocol,
-                "sequence": int((current or {}).get("sequence", 0)) + 1,
+                "sequence": int((recorded or {}).get("sequence", 0)) + 1,
                 "published_at_utc": _now_utc(),
                 "time_semantics": TIME_SEMANTICS,
             }
+            fastest = fastest_before(recorded, time_ms, protocol)
+            if fastest is not None:
+                record["fastest_ever"] = fastest
             for name, payload in (
                 (BOARD_STATE_FILE, {"learner": learner, "record": record}),
                 (CHAMPION_ACTOR_FILE, actor_payload),
@@ -819,6 +1016,26 @@ class FileRecordBoard:
             return True
 
 
+def _own_car_folders(
+    root: Path, runs_root: Path, spec: LeagueSpec, log: Callable[[str], None]
+) -> list[Path]:
+    """The folders of the league's cars that its records may be moved from: named as the
+    league names its cars (``<league>-mNN``, ``default_members``) and inside ``runs_root``.
+    A car named otherwise is said and left alone."""
+
+    own = re.compile(re.escape(root.name) + r"-m[0-9]{2}")
+    base = runs_root.resolve()
+    folders = []
+    for member in spec.members:
+        folder = runs_root / member.name
+        if own.fullmatch(member.name) is None or base not in folder.resolve().parents:
+            log(f"Car '{member.name}' is not one of this league's own folders; its records "
+                "are left as they are.")  # fmt: skip
+            continue
+        folders.append(folder)
+    return folders
+
+
 def set_aside_records(
     root: Path,
     runs_root: Path,
@@ -874,19 +1091,27 @@ def set_aside_records(
         while folder.exists():  # never on top of an earlier set of records
             extra += 1
             folder = root / SET_ASIDE_FOLDER / f"{stamp}-{extra}"
+        cars = _own_car_folders(root, runs_root, spec, log)
+        # In an order a stop half way cannot spoil. Each car is told first that its
+        # champion's time no longer counts (telling it twice does no harm); then the cars'
+        # laps go, and the league's own files last, its fastest lap's path the very last.
+        # While any of the league's files is left, the next start finds the same reason and
+        # finishes the work, and no car can put a time made through a block on the board.
+        for car in cars:
+            if car.is_dir():
+                touch(car / CHAMPION_UNTIMED_FILE)
         moved = 0
-        places = [(root, league_files, folder)]
-        for member in spec.members:
-            places.append((runs_root / member.name, lap_files, folder / member.name))
+        own_files = (
+            *(name for name in league_files if name != BEST_LAP_PATH_FILE), BEST_LAP_PATH_FILE,
+        )  # fmt: skip
+        places = [(car, lap_files, folder / car.name) for car in cars]
+        places.append((root, own_files, folder))
         for source_root, names, target in places:
             for name in names:
                 if (source_root / name).exists():
                     target.mkdir(parents=True, exist_ok=True)
                     replace_file(source_root / name, target / name)
                     moved += 1
-        for member in spec.members:
-            if (runs_root / member.name).is_dir():
-                touch(runs_root / member.name / CHAMPION_UNTIMED_FILE)
         log(
             f"Because {reason}, the champion and fastest lap made before are set aside in "
             f"{SET_ASIDE_FOLDER}/{folder.name} ({moved} files"
@@ -955,7 +1180,7 @@ class LeagueAggregator:
         self.eval_every_episodes = eval_every_episodes
         self.log = log
         self.clock = clock
-        self.board = FileChampionBoard(root)
+        self.board = FileChampionBoard(root, log=log)
         self.record_board = FileRecordBoard(root)
         self.views = [
             _MemberView(member, RunMonitor(runs_root / member.name)) for member in spec.members
@@ -1234,7 +1459,13 @@ class LeagueAggregator:
         self._event("evaluation", **evidence)
 
     def _keep_best_lap(self) -> None:
-        """Copy the fastest lap any member has driven into the league folder."""
+        """Copy the fastest lap any member has driven into the league folder.
+
+        Only a lap whose record, inputs and path are all there and were written together
+        (``_one_lap_marks``), and none of which changed while they were copied: a lap the
+        car is still writing is tried again at the next poll, so the league never pairs one
+        lap's time with another lap's path. The league's files are put in place whole, the
+        record last, as the car writes its own."""
 
         try:
             own = json.loads((self.root / BEST_LAP_RECORD_FILE).read_text(encoding="utf-8"))
@@ -1243,28 +1474,37 @@ class LeagueAggregator:
             best = None
         for view in self.views:
             member_root = self.runs_root / view.member.name
+            record_file = member_root / BEST_LAP_RECORD_FILE
+            sources = (member_root / BEST_LAP_INPUTS_FILE, member_root / BEST_LAP_PATH_FILE)
+            before = _one_lap_marks(record_file, *sources)
+            if before is None:
+                continue
             try:
-                record = json.loads(
-                    (member_root / BEST_LAP_RECORD_FILE).read_text(encoding="utf-8")
-                )
+                record = json.loads(record_file.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             time_ms = record.get("finish_ms") if isinstance(record, dict) else None
             if not isinstance(time_ms, int) or (isinstance(best, int) and time_ms >= best):
                 continue
+            copies: list[tuple[Path, Path]] = []
             try:
-                shutil.copyfile(
-                    member_root / BEST_LAP_INPUTS_FILE, self.root / BEST_LAP_INPUTS_FILE
-                )
-                if (member_root / BEST_LAP_PATH_FILE).is_file():
-                    shutil.copyfile(
-                        member_root / BEST_LAP_PATH_FILE, self.root / BEST_LAP_PATH_FILE
-                    )
+                for source in sources:
+                    temporary = self.root / f".{source.name}.{os.getpid()}.tmp"
+                    copies.append((temporary, self.root / source.name))
+                    shutil.copyfile(source, temporary)
+                if _one_lap_marks(record_file, *sources) != before:
+                    continue  # the car wrote a lap meanwhile
+                for temporary, target in copies:
+                    replace_file(temporary, target)
                 atomic_json(
                     self.root / BEST_LAP_RECORD_FILE, {**record, "member": view.member.name}
                 )
             except OSError:
                 continue
+            finally:
+                for temporary, _target in copies:
+                    with contextlib.suppress(OSError):
+                        temporary.unlink(missing_ok=True)
             best = time_ms
 
     # ----------------------------------------------------------------------------------
@@ -1305,6 +1545,14 @@ class LeagueAggregator:
         if stall is not None and minutes is not None and minutes >= stall:
             return f"{STALL_REASON} for {minutes:.0f} min"
         return None
+
+    def session_seconds(self) -> float | None:
+        """How long this session has trained, as its time limit counts it (time the PC
+        slept left out); ``None`` before it started."""
+
+        if self._session_started is None:
+            return None
+        return max(0.0, self.clock() - self._session_started)
 
     def skip_time(self, seconds: float) -> None:
         """Leave ``seconds`` out of this session's timers: time in which the league did not

@@ -56,6 +56,7 @@ from tmrl_speedrun.algorithms.iqn import (
     IQNError,
     IQNSettings,
     load_settings_file,
+    network_differences,
     recipe_problems,
     settings_in,
     write_settings_file,
@@ -82,8 +83,13 @@ from tmrl_speedrun.explore_environment import ExploreEnvironment
 from tmrl_speedrun.file_lock import try_lock
 from tmrl_speedrun.forever_files import replace_file, retry_while_busy
 from tmrl_speedrun.forever_league import (
+    EXIT_INTERRUPTED,
     HEARTBEAT_FILE,
     RECIPES,
+    SESSION_COMPLETED,
+    SESSION_EXIT_CODES,
+    SESSION_FAILED,
+    SESSION_INTERRUPTED,
     SHARED_LEARNER_CONFIG,
     STALL_REASON,
     ControllerWatch,
@@ -106,9 +112,11 @@ from tmrl_speedrun.forever_league import (
     record_member,
     set_aside_records,
     touch,
+    write_session_end,
 )
 from tmrl_speedrun.forever_training import (
     CHAMPION_ACTOR_FILE,
+    RECORD_PROTOCOL,
     RUN_FILE,
     SESSION_LIMITS_FILE,
     STATE_BACKUP_FILE,
@@ -120,6 +128,7 @@ from tmrl_speedrun.forever_training import (
     LeagueLink,
     SessionLimits,
     StopSignal,
+    nonfinish_protocol,
     read_run_config,
     read_run_timebase,
     record_run_timebase,
@@ -139,11 +148,13 @@ from tmrl_speedrun.safe_load import load_state
 from tmrl_speedrun.scout import SHARED_FOLDER, Detour, PracticeBook, SplitTimes
 from tmrl_speedrun.shared_learner import (
     ADDRESS_FILE,
+    DEFAULT_CAPACITY,
     LEARNER_STATE_BACKUP_FILE,
     LEARNER_STATE_FILE,
     LEARNER_STATUS_FILE,
     LEARNER_STOP_FILE,
     RemoteLearnerLink,
+    race_spool_rows,
     read_learner_status,
 )
 from tmrl_speedrun.sight import SIGHTS, sight_dimension
@@ -169,6 +180,7 @@ from tmrl_speedrun.timebase import (
 )
 from tmrl_speedrun.tracks import (
     DEFAULT_TRACK_ID,
+    TRACK_FILE,
     Track,
     TrackError,
     apply_track,
@@ -181,6 +193,7 @@ from tmrl_speedrun.tracks import (
 from tmrl_speedrun.trail import is_explore
 from tmrl_speedrun.trail import read_state as read_trail_state
 from tmrl_speedrun.weight_noise import DEFAULT_SIZES, WeightNoise, parse_sizes, sizes_text
+from tmrl_speedrun.wsl_replay_cache import wsl_replay_folder
 
 DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "tmrl-train-qrsac-forever-v1.toml"
 # New runs charge the reward's time terms with the game clock (docs/HOST_CLOCK_QUANTIZATION.md).
@@ -212,9 +225,9 @@ LEARNER_SAVE_QUIET_S = 120.0
 LEARNER_SAVE_MAX_S = 1200.0
 # Where a learner that runs on this side keeps its replay between sessions, in the league's
 # folder (tools/shared_learner.py, replay_cache_for); a learner in WSL keeps it in its Linux
-# home folder, under WSL_REPLAY_FOLDER/<league>.
+# home folder, in a folder named after the league's whole folder as WSL sees it
+# (wsl_replay_cache.py, from ``wsl_path``).
 LEARNER_REPLAY_FOLDER = "learner-replay"
-WSL_REPLAY_FOLDER = "tmrl-runs/shared-learner"
 # The recipe whose progress-search settings a new track's reward line is checked with.
 TRACK_CHECK_CONFIG = PROJECT_ROOT / "configs" / "tmrl-train-qrsac-forever-tickgym-big-calm2.toml"
 LOCK_FILE = RUNS_ROOT / "driver.lock"
@@ -1422,6 +1435,10 @@ def command_train(args: argparse.Namespace) -> int:
             iqn=iqn,
             log=log,
             ppo=ppo,
+            # A car that learns itself keeps its replay with the map's kill blocks, and never
+            # learns again from one driven under other blocks (its own, or a source's).
+            kill_blocks=None if track is None else track.kill_blocks,
+            track_record=None if track is None else TRACKS_ROOT / track.id / TRACK_FILE,
         )
         if iqn is not None:
             log(
@@ -1451,16 +1468,21 @@ def command_train(args: argparse.Namespace) -> int:
             league_root = run_root(member.league)
             trainer.league = LeagueLink(
                 member=root.name,
-                board=FileChampionBoard(league_root),
+                board=FileChampionBoard(league_root, log=log),
                 adopt_margin_ms=(
                     settings.promote_margin_ms
                     if args.adopt_margin_ms is None
                     else args.adopt_margin_ms
                 ),
-                # Champion times are averages over this many start variants.
-                protocol=f"start_variants_v1x{settings.eval_laps_per_side}",
+                # Champion times are averages over this many start variants, with laps that
+                # do not finish scored as this run's non-finish score (named where it is not
+                # the usual 120 s: a map whose races may last longer).
+                protocol=f"start_variants_v1x{settings.eval_laps_per_side}"
+                + nonfinish_protocol(trainer.nonfinish_ms),
                 # Asked for: also keeps the driver fastest from the standard start (a file).
                 record_board=FileRecordBoard(league_root) if args.record_board else None,
+                # One finished lap from the standard start, however many laps a test has.
+                record_protocol=RECORD_PROTOCOL + nonfinish_protocol(trainer.nonfinish_ms),
             )
             log(f"Member of league '{member.league}' (shares its fastest champion)")
             if args.record_board:
@@ -1470,7 +1492,16 @@ def command_train(args: argparse.Namespace) -> int:
                 )
             if args.remote_learner:
                 trainer.remote = RemoteLearnerLink(
-                    league_root, root.name, use_average=args.remote_average_driver
+                    league_root,
+                    root.name,
+                    use_average=args.remote_average_driver,
+                    # A whole race's rows: a finished lap reaches the learner in one piece.
+                    max_rows=race_spool_rows(
+                        config.episode.timeout_s,
+                        config.action.frequency_hz,
+                        config.algorithm.n_step,
+                        trainer.learner.observation_dim,
+                    ),
                 )
                 log("Drives for the league's shared learner; nothing is learned in this car.")
                 if args.scout:
@@ -1599,6 +1630,21 @@ def iqn_league_settings(args: argparse.Namespace) -> IQNSettings | None:
         raise SystemExit(
             "these options are for a QR-SAC league, not an IQN one: " + ", ".join(refused)
         )
+    # Its learner takes both from its settings, so these were left out without a word.
+    own = [
+        name
+        for name, used in (
+            ("--learner-batch", args.learner_batch is not None),
+            ("--learner-replay-rows", args.learner_replay_rows > 0),
+        )
+        if used
+    ]
+    if own:
+        raise SystemExit(
+            "an IQN (or Rainbow) league learns with the batch and the replay size in its "
+            "settings file (batch_size and memory_capacity: --iqn-config), so these would be "
+            "left out: " + ", ".join(own)
+        )
     if not args.fresh and not args.source_run:
         raise SystemExit(
             "an IQN league starts --fresh, or from another IQN league's learner (--source-run)"
@@ -1608,6 +1654,29 @@ def iqn_league_settings(args: argparse.Namespace) -> IQNSettings | None:
         return load_settings_file(path)
     except IQNError as exc:
         raise SystemExit(str(exc)) from exc
+
+
+def iqn_continuation_refusal(source_run: str, settings: IQNSettings) -> str | None:
+    """Why a new IQN league with ``settings`` cannot continue IQN league ``source_run``'s
+    learner, in words; ``None`` when it can. Its network has to be built and read the same
+    way (``iqn.NETWORK_SETTINGS``: the actions, layer sizes, cosine count, dueling head,
+    noisy layers, mini-race clock): Rainbow is IQN with noisy layers, so neither continues
+    the other. Asked before anything is recorded: a league recorded with settings its
+    learner cannot load could never be started under its name."""
+
+    try:
+        theirs = load_settings_file(run_root(source_run) / IQN_SETTINGS_FILE)
+    except IQNError as exc:
+        return f"league '{source_run}' has no IQN settings this league can compare with: {exc}"
+    differences = network_differences(theirs, settings)
+    if not differences:
+        return None
+    return (
+        f"the IQN network of league '{source_run}' was made with other settings than this "
+        f"league's ({'; '.join(differences)}), so its learner cannot be continued with them. "
+        f"Give this league the same ones (--iqn-config, or that league's {IQN_SETTINGS_FILE}), "
+        "or start from scratch (--fresh)"
+    )
 
 
 def actor_critic_league_settings(args: argparse.Namespace) -> tuple[str, Any] | None:
@@ -1646,9 +1715,21 @@ def actor_critic_league_settings(args: argparse.Namespace) -> tuple[str, Any] | 
     asked = getattr(args, f"{method}_config")
     path = Path(asked) if asked else PROJECT_ROOT / METHOD_DEFAULT_CONFIGS[method]
     try:
-        return method, load_method(method, path)
+        settings = load_method(method, path)
     except MethodError as exc:
         raise SystemExit(str(exc)) from exc
+    # Its learner waits for this many rows before any update: in a smaller replay it would
+    # never learn (the learner refuses it too, but only once the league is recorded).
+    asked_rows = int(getattr(args, "learner_replay_rows", 0) or 0)
+    rows = asked_rows if asked_rows > 0 else DEFAULT_CAPACITY
+    if settings.learning_starts > rows:
+        raise SystemExit(
+            f"{title} first learns once its replay holds {settings.learning_starts:,} rows "
+            f"(learning_starts in {path.name}), but this league's replay holds {rows:,} "
+            "(--learner-replay-rows): it would never learn. Give it a larger replay, or the "
+            "method a smaller learning_starts"
+        )
+    return method, settings
 
 
 def method_record(args: argparse.Namespace, method: str) -> dict[str, str]:
@@ -1824,16 +1905,21 @@ def learner_files_mark(root: Path) -> tuple[tuple[str, int, int], ...]:
 
 def wsl_replay_bytes(root: Path) -> int | None:
     """How many bytes the replay cache of league ``root``'s learner in WSL holds right now
-    (WSL_REPLAY_FOLDER/<league> in its Linux home folder, where tools/shared_learner.py
-    keeps it), read inside WSL; ``None`` when that cannot be read. The number grows while
-    the learner writes its replay there, which nothing on the Windows side shows."""
+    (in its Linux home folder, named after the league's whole folder as
+    tools/shared_learner.py names it), read inside WSL; ``None`` when that cannot be
+    read. The number grows while the learner writes its replay there, which nothing on the
+    Windows side shows."""
 
+    try:
+        folder = wsl_replay_folder(wsl_path(root))
+    except SystemExit:
+        return None  # not on a lettered drive: no learner in WSL could have it
     try:
         done = subprocess.run(
             [
                 "wsl.exe", "-d", WSL_DISTRO, "--cd", "~", "--exec",
                 # No Linux shell in between: the league's name is passed as it is.
-                "du", "-sb", "--", f"{WSL_REPLAY_FOLDER}/{root.name}",
+                "du", "-sb", "--", folder,
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -2020,6 +2106,11 @@ def free_space_floors(shared_learner: bool, cars: int) -> tuple[float, float]:
     return min(FREE_SPACE_WARN_GB, 2 * stop), stop
 
 
+class NoRoomToStart(SystemExit):
+    """A league refused for too little disk space: to be started again once there is room,
+    so ``train`` ends with EXIT_INTERRUPTED rather than as a failure (``main``)."""
+
+
 def check_free_space_to_start(
     in_wsl: bool, *, shared_learner: bool = True, cars: int = 0
 ) -> str | None:
@@ -2038,7 +2129,7 @@ def check_free_space_to_start(
             if shared_learner
             else "each car saves a replay of 0.2-0.3 GB"
         )
-        raise SystemExit(
+        raise NoRoomToStart(
             f"The league was not started: {free_space_words(folder, free)}, and it needs at "
             f"least {stop_gb:g} GB to save as it trains ({what}). Free some space and start it "
             "again; old leagues' replay caches are often the largest files."
@@ -2438,6 +2529,11 @@ def create_league(root: Path, args: argparse.Namespace) -> LeagueSpec:
                 f"this {TITLES[league_method(spec)]} league to continue from. Its learner saves "
                 "every few minutes: train it a little longer, or start from scratch (--fresh)"
             )
+    if iqn is not None and source_spec is not None:
+        # An IQN learner continues the source's network only as it was built and read.
+        refusal = iqn_continuation_refusal(str(args.source_run), iqn)
+        if refusal is not None:
+            raise SystemExit(refusal)
     root.mkdir(parents=True, exist_ok=True)
     if iqn is not None:
         # Frozen with the league: its learner and cars read this copy at every start.
@@ -2853,6 +2949,12 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
         root, RUNS_ROOT, spec, eval_every_episodes=args.eval_every, log=log
     )
     outcome = "error"
+    # How the session ended (forever_league.SESSION_EXIT_CODES): failed unless it gets to
+    # its end the ordinary way. ``failure`` is set when its learner ended by itself, and
+    # ``to_carry_on`` when it stops to be started again (too little space, a frozen learner).
+    ending = SESSION_FAILED
+    failure: str | None = None
+    to_carry_on = False
     try:
         new_members = [
             member for member in spec.members if not (run_root(member.name) / STATE_FILE).exists()
@@ -3102,18 +3204,25 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                             f"runs/forever/{name}/console.log"
                         )
             if not active:
-                outcome = (
-                    f"stopped ({aggregator.stop_reason or stop.reason or 'stop requested'})"
-                    if stopping
-                    else "error: every car stopped by itself"
-                )
+                said = aggregator.stop_reason or stop.reason or "stop requested"
+                if not stopping:
+                    outcome, ending = "error: every car stopped by itself", SESSION_FAILED
+                elif failure is not None:
+                    outcome, ending = f"error: {failure}", SESSION_FAILED
+                elif to_carry_on:
+                    outcome = f"interrupted ({said}); start it again to carry on"
+                    ending = SESSION_INTERRUPTED
+                else:
+                    outcome, ending = f"stopped ({said})", SESSION_COMPLETED
                 break
             if stopping:
                 continue
             reason = (stop.reason or "stop requested") if stop() else None
             if reason is None and learner is not None and learner.poll() is not None:
-                # Cars without a learner would drive the same driver for ever.
+                # Cars without a learner would drive the same driver for ever. A failure:
+                # nothing asked the learner to end.
                 reason = f"the shared learner stopped (exit code {learner.returncode})"
+                failure = reason
                 aggregator.stop_reason = reason
                 log(f"Stopping: {reason}; see runs/forever/{root.name}/learner-console.log")
             if reason is None and learner_watch is not None:
@@ -3122,6 +3231,7 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                 quiet = learner_watch.quiet_minutes()
                 if quiet is not None:
                     learner_frozen = True  # ended after the stop wait, not waited on longer
+                    to_carry_on = True  # it goes on from its last save when started again
                     reason = (
                         f"the shared learner has written nothing for {quiet:.0f} min, so it "
                         "seems frozen"
@@ -3142,6 +3252,7 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                         f"{free_space_words(*lowest)}, so the league stops while {savers} can "
                         "still save; free some space and start it again"
                     )
+                    to_carry_on = True
                     aggregator.stop_reason = reason
                     log(f"Stopping automatically: {reason}.")
                 elif lowest is not None and lowest[1] < warn_gb:
@@ -3211,13 +3322,14 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                     )
         aggregator.poll(active=set())
         log(f"League {outcome}; every car's state is saved under runs/forever/")
-        return 0 if outcome.startswith("stopped") else 1
+        return SESSION_EXIT_CODES[ending]
     except SystemExit:
         raise
     except BaseException as exc:
         outcome = f"error: {type(exc).__name__}: {exc}"
+        ending = SESSION_FAILED
         log(f"The league controller ended with an error: {type(exc).__name__}: {exc}")
-        return 1
+        return SESSION_EXIT_CODES[ending]
     finally:
         try:
             # Never leave cars running without a controller.
@@ -3237,6 +3349,10 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                 if line is not None:
                     log(line)
             aggregator.end_session(outcome)
+            # For whoever started it (the block step, a person): how it ended, beside its
+            # exit code. Never in the way of the rest of the clean-up.
+            with contextlib.suppress(OSError, ValueError):
+                write_session_end(root, ending, outcome, aggregator.session_seconds())
         finally:
             (root / STOP_FILE).unlink(missing_ok=True)
             finished.set()
@@ -4202,9 +4318,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Exit codes of ``train`` for a league (forever_league.SESSION_EXIT_CODES): 0 when it
+    completed, EXIT_INTERRUPTED (75) when it stopped or would not start for a reason meant
+    to be carried on, 1 (or any other) when it failed."""
+
     os.chdir(PROJECT_ROOT)
     args = build_parser().parse_args(argv)
-    return int(args.function(args))
+    # On a PC with more than one NVIDIA card: the card its setup chose and tested, for this
+    # process and everything it starts (the learner, the cars). ``this_pc.ThisPC.use_card``.
+    THIS_PC.use_card()
+    try:
+        return int(args.function(args))
+    except NoRoomToStart as refused:
+        print(refused, file=sys.stderr, flush=True)
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":
