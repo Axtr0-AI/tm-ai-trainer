@@ -1384,8 +1384,11 @@ METHOD_LABELS[METHOD_HANDOVER] = (
     "IQN + SAC (experimental; IQN learns first, its driving is copied into QR-SAC)"
 )
 METHOD_NAMES[METHOD_HANDOVER] = "IQN + SAC"
-# How long IQN + SAC's first two steps learn (the tested lengths, 60 + 45 minutes each).
-HANDOVER_SAC_MINUTES = 105
+# How long IQN + SAC's first two steps learn. Step 1 only trains the critics the last step
+# starts from: on Vacanza (2026-11-29, one run each, same IQN teacher, 100 real laps) a
+# league from critics of an 8-minute QR-SAC league was 0.059 s FASTER than one from critics
+# of a 105-minute one (15.839 against 15.897 s), so it is short. IQN's is the tested length.
+HANDOVER_SAC_MINUTES = 10
 HANDOVER_IQN_MINUTES = 105
 DRIVER_METHODS = (*ACTOR_CRITIC_METHODS, METHOD_PPO)  # QR-SAC's driver and recipes
 # What a new PPO league learns with (under configs/).
@@ -1497,7 +1500,7 @@ METHOD_HELP = (
     "laps and learns the IQN driver's choices for what it sees; only the AI's own driving is "
     "used). 4: the league itself starts from that copy, with step 1's critics, and trains on "
     "as a QR-SAC league with the temperature held. The stop rule applies to step 4 only. If "
-    "IQN finds no lap, step 4 starts from step 1's champion instead. Stop and Start carry on "
+    "IQN finds no lap, step 4 starts as plain QR-SAC instead. Stop and Start carry on "
     "with the step that was running. In tests (Vacanza, Niflheim, Bathroom Plunge; 100 real "
     "laps each) the league after the copy was 0.07 to 0.21 s faster than the same QR-SAC "
     "league given the same 60 minutes from its own champion; that is not the same total time, "

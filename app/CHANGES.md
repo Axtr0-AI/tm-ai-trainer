@@ -1,5 +1,9 @@
 # What's new
 
+## 0.6.1 (2026-11-29)
+- IQN + SAC reaches its last step about 1.5 hours sooner: its first QR-SAC league now learns for 10 minutes instead of 105 (it only trains the critics the last step starts from, and in a test on Vacanza critics from 8 minutes did as well as those from 105).
+- If neither the QR-SAC nor the IQN step finds a lap, IQN + SAC now starts a plain QR-SAC league from scratch instead of failing.
+
 ## 0.6 (2026-11-29)
 - New learning method, IQN + SAC (experimental, Advanced tab, GPU league from scratch): one Start runs a QR-SAC league, then an IQN league, then copies IQN's driving into QR-SAC, and the league trains on from that copy. Stop and Start carry on with the step that was running.
 - A PC that sleeps in the middle of training no longer gets its learner stopped as "frozen", and champion numbers keep counting after a kill-block change (the fine-tuner files its work by them).

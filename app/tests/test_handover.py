@@ -70,10 +70,12 @@ class FakeSteps:
     would leave behind (a league's record and champion, the copy's file)."""
 
     def __init__(self, root: Path, *, iqn_lap: bool = True, copy_ok: bool = True,
-                 gate: bool = True, stop_in: str | None = None) -> None:  # fmt: skip
+                 gate: bool = True, stop_in: str | None = None,
+                 sac_lap: bool = True) -> None:  # fmt: skip
         self.root = root
         self.commands: list[list[str]] = []
         self.iqn_lap, self.copy_ok, self.gate, self.stop_in = iqn_lap, copy_ok, gate, stop_in
+        self.sac_lap = sac_lap
 
     def __call__(self, command: list[str], **_kwargs: Any) -> tuple[int, float, bool]:
         self.commands.append(command)
@@ -85,7 +87,8 @@ class FakeSteps:
             record = {"config": STANDARD, "backend": {"kind": "tickgym", "sight": "rays-v1"}}
             (folder / "run.json").write_text(json.dumps(record), encoding="utf-8")
             (folder / "learner-state.pt").write_bytes(b"state")
-            if run != f"{RUN}-iqn" or self.iqn_lap:
+            lap = {f"{RUN}-iqn": self.iqn_lap, f"{RUN}-sac": self.sac_lap}.get(run, True)
+            if lap:
                 (folder / "league-best.pt").write_bytes(b"best")
             if self.stop_in == run:
                 self.stop_in = None
@@ -210,6 +213,19 @@ def test_without_an_iqn_lap_the_league_starts_from_qrsacs_champion(places: Path)
     assert "--no-learner-explore" not in final and option(final, "--league-config") is None
     assert option(final, "--max-minutes") == "600"
     assert any("IQN found no lap" in line for line in said)
+
+
+def test_with_no_lap_from_either_step_the_league_starts_from_scratch(places: Path) -> None:
+    # A short step 1 may end before QR-SAC finds a lap: with no IQN lap either, the league
+    # is a plain QR-SAC league from scratch (there is no champion to start from).
+    steps = FakeSteps(places, iqn_lap=False, sac_lap=False)
+    said: list[str] = []
+    assert run_tool(places, steps, said) == 0
+    final = steps.commands[-1]
+    assert option(final, "--source-run") is None and "--fresh" in final
+    assert final[final.index("--run-name") + 1] == RUN
+    assert option(final, "--max-minutes") == "600"
+    assert any("from scratch, as plain QR-SAC" in line for line in said)
 
 
 def test_a_copy_that_misses_the_gate_still_starts_the_league(places: Path) -> None:

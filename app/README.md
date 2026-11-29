@@ -312,7 +312,9 @@ league.
 
 **IQN + SAC (experimental)** is offered for a new GPU league from scratch. It is not a learner
 of its own but four steps in a row, all started by one press of *Start training*:
-1. a QR-SAC league `<run>-sac` learns the map for 105 minutes;
+1. a QR-SAC league `<run>-sac` learns the map for 10 minutes (it only trains the critics
+   step 4 starts from; critics of an 8-minute league did as well as those of a 105-minute
+   one in a test on Vacanza);
 2. an IQN league `<run>-iqn` learns it for 105 minutes;
 3. IQN's driving is copied into a QR-SAC driver (about half an hour): the copy drives its own
    laps and learns which choice the IQN driver would make for what it sees. Only the AI's own
@@ -322,8 +324,8 @@ of its own but four steps in a row, all started by one press of *Start training*
 
 The stop rule on the Settings tab applies to step 4 only. *Stop* ends the step that is
 running, and *Start training* carries on with it (a league step gets the minutes it has
-left). If IQN finds no lap, or the copy cannot be made, step 4 starts from step 1's champion
-instead and the log says so. The panel's log shows each step's lines, marked `[step 1 SAC]`,
+left). If IQN finds no lap, or the copy cannot be made, step 4 starts as plain QR-SAC
+instead (from step 1's champion if it has one) and the log says so. The panel's log shows each step's lines, marked `[step 1 SAC]`,
 `[step 2 IQN]` or `[step 3 copy]`; the step leagues are runs of their own on the map, and
 `runs/handover/<run>/handover.json` keeps which steps are done. In tests on three maps (100
 real laps each), the league after the copy was 0.07 to 0.21 s faster than the same QR-SAC

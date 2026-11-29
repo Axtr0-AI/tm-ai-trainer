@@ -4,7 +4,8 @@ A new GPU league started with ``train_forever.py train --handover`` (the control
 learning method "IQN + SAC") is made in four steps, each one a process of its own:
 
 1. a QR-SAC league ``<run>-sac`` learns the map from scratch for ``--handover-sac-minutes``
-   (its critics are what the last step starts from);
+   (10 by default: its critics are what the last step starts from, and critics of an
+   8-minute league did as well as those of a 105-minute one);
 2. an IQN league ``<run>-iqn`` learns the map from scratch for ``--handover-iqn-minutes``;
 3. its champion's driving is copied into a QR-SAC driver (``distill_driver.py dagger``:
    the teacher's own laps, then the copy's own laps labelled with the teacher's choices;
@@ -19,8 +20,8 @@ QR-SAC league carried on for the same 60 minutes from its own champion): faster 
 against 13.348 s). Not yet compared at equal TOTAL time (the hand-over also has the IQN
 league and the copying on its side), and not compared over many hours.
 
-If IQN finds no lap, or the copy cannot be made, step 4 starts the league from step 1's
-champion instead (plain QR-SAC), and says so.
+If IQN finds no lap, or the copy cannot be made, step 4 starts the league as plain QR-SAC
+instead (from step 1's champion, or from scratch when step 1 found none), and says so.
 
 A stop (the run's ``stop`` file, as the panel writes it) is passed on to the step that is
 running; the next start of the same run carries on with that step (a league step gets the
@@ -56,7 +57,10 @@ LEARNER_STATE_FILE = "learner-state.pt"
 SESSION_END_FILE = "session-end.json"
 EXIT_COMPLETED, EXIT_FAILED, EXIT_INTERRUPTED = 0, 1, 75
 
-DEFAULT_SAC_MINUTES = 105.0
+# Step 1 only trains the critics step 4 starts from: critics of an 8-minute QR-SAC league
+# did as well as those of a 105-minute one (Vacanza, 2026-11-29: 15.839 against 15.897 s on
+# 100 real laps, one run each).
+DEFAULT_SAC_MINUTES = 10.0
 DEFAULT_IQN_MINUTES = 105.0
 # A league step with less than this left is counted as done (a session needs a minute or two
 # just to start its cars and learner).
@@ -285,8 +289,11 @@ def final_options(plan: Plan, recipe: str, sight: str | None) -> list[str]:
 
 
 def fallback_options(plan: Plan) -> list[str]:
-    """Step 4 when there is no copy: a new league from step 1's champion (plain QR-SAC)."""
+    """Step 4 when there is no copy: a new league from step 1's champion (plain QR-SAC), or,
+    when step 1 was too short to find one, a new QR-SAC league from scratch."""
 
+    if not (RUNS_ROOT / plan.sac_run / LEAGUE_BEST_FILE).is_file():
+        return [*plan.new_league, "--fresh", *plan.limits, *plan.final_only]
     options, _flags = split_options(plan.new_league, (), ("--no-learner-explore",))
     return [*options, "--source-run", plan.sac_run, *plan.limits, *plan.final_only]
 
@@ -523,7 +530,7 @@ class Handover:
         if not teacher.is_file():
             self.say(
                 f"{STEP_LABELS[COPY]}: IQN found no lap ('{self.plan.iqn_run}' has no champion), "
-                f"so there is nothing to copy. The league starts from QR-SAC's champion instead."
+                f"so there is nothing to copy. The league starts as plain QR-SAC instead."
             )
             record.update(done=True, copied=False, why="no IQN champion")
             self.save()
@@ -554,7 +561,7 @@ class Handover:
         if not copied:
             self.say(
                 f"{STEP_LABELS[COPY]}: no copy was made (exit code {code}). The league starts "
-                "from QR-SAC's champion instead."
+                "as plain QR-SAC instead."
             )
         record.update(done=True, copied=copied)
         self.save()
@@ -610,8 +617,8 @@ class Handover:
         seeded = copied and self.seed(recipe)
         if copied and not seeded:
             self.say(
-                f"{STEP_LABELS[FINAL]}: the copy could not start a league; starting from "
-                "QR-SAC's champion instead."
+                f"{STEP_LABELS[FINAL]}: the copy could not start a league; starting as plain "
+                "QR-SAC instead."
             )
         options = (
             final_options(plan, recipe, league_sight(plan.sac_run))
@@ -620,10 +627,13 @@ class Handover:
         )
         final.update(started=True, from_copy=seeded)
         self.save()
-        self.say(
-            f"{STEP_LABELS[FINAL]}: league '{plan.run}' from "
-            + ("the copy of IQN's driving" if seeded else f"QR-SAC's champion ('{plan.sac_run}')")
-        )
+        if seeded:
+            start = "the copy of IQN's driving"
+        elif "--source-run" in options:
+            start = f"QR-SAC's champion ('{plan.sac_run}')"
+        else:
+            start = "scratch, as plain QR-SAC (step 1 found no champion either)"
+        self.say(f"{STEP_LABELS[FINAL]}: league '{plan.run}' from {start}")
         # The league reads the run's own stop file, the one the panel writes.
         code, _ran, _stopped = self.runner(
             train_command(plan.run, options), mark="", stop_file=None,

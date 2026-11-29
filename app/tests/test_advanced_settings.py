@@ -1358,7 +1358,10 @@ def test_the_help_and_the_notes_say_honestly_what_crossq_and_redq_are() -> None:
     assert (redq.critic_count, redq.target_subset, redq.updates_per_row, redq.actor_every) == (
         10, 2, 20.0, 20
     )  # fmt: skip
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    # The trainer's guide: README.md in the download; a project that has a README of its
+    # own keeps the guide as docs/TRAINER_GUIDE.md.
+    guide = ROOT / "docs" / "TRAINER_GUIDE.md"
+    readme = (guide if guide.is_file() else ROOT / "README.md").read_text(encoding="utf-8")
     assert "**CrossQ (experimental)**" in readme and "**REDQ (experimental)**" in readme
     flowing = " ".join(readme.split())  # the README's lines wrap anywhere
     assert "have not been run on a map" not in flowing
