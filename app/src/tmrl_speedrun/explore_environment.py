@@ -50,6 +50,7 @@ from tmrl_speedrun.lap_recorder import FinishZone
 from tmrl_speedrun.progress import Centerline, CenterlineError
 from tmrl_speedrun.tick_maps import open_gym_map
 from tmrl_speedrun.tickgym_environment import (
+    COMPARE_CHECKPOINTS,
     TickGymEnvironment,
     TickGymError,
     TickGymSettings,
@@ -684,7 +685,25 @@ class ExploreEnvironment(TickGymEnvironment):
             self._weigh(result)
             filed = self._file_ways(result)
             self._log_race(result, grew=self.adopted > laid, filed=filed)
+            # A race ended by this class's own rules is looked at here (the base class looked
+            # at those it ended itself).
+            self._note_furthest(result)
         return result
+
+    def _furthest_record(self, result: EnvironmentStep) -> dict[str, Any]:
+        """How far a race that did not finish got on a no-lap map: its trail grows and changes
+        under the cars, so by the checkpoints taken first, then the metres along the line
+        the race drove on (the trail, a part of it, or a way), with that line named."""
+
+        record = super()._furthest_record(result)
+        state = self._trail_state
+        record["compare"] = COMPARE_CHECKPOINTS
+        record["line"] = {
+            "kind": f"the way to patch {self._way}" if self._way else "the trail",
+            "trail_version": 0 if state is None else state.version,
+            "length_m": round(float(self.centerline.total_length_m), 1),
+        }
+        return record
 
     def _log_race(self, result: EnvironmentStep, *, grew: bool, filed: int = 0) -> None:
         """For the record only: how some of this car's races ended and where."""

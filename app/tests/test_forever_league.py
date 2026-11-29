@@ -29,6 +29,11 @@ from tmrl_speedrun.tickgym_environment import (
     BEST_LAP_INPUTS_FILE,
     BEST_LAP_PATH_FILE,
     BEST_LAP_RECORD_FILE,
+    COMPARE_CHECKPOINTS,
+    COMPARE_SHARE,
+    FURTHEST_RUN_INPUTS_FILE,
+    FURTHEST_RUN_PATH_FILE,
+    FURTHEST_RUN_RECORD_FILE,
     TickGymSettings,
     read_run_backend,
     record_run_backend,
@@ -416,6 +421,48 @@ def test_a_cars_fastest_lap_is_copied_only_whole(
     assert kept() == 53_000 and (root / BEST_LAP_PATH_FILE).read_text("utf-8") == "path 53000"
 
 
+def test_the_league_keeps_the_furthest_run_of_its_cars(tmp_path: Path) -> None:
+    aggregator = _aggregator(tmp_path, [0.0], [])
+    root = tmp_path / "lg"
+
+    def write_run(name: str, share: float, **more: Any) -> None:
+        # As a car keeps its furthest run: inputs, path, and its record last.
+        car = tmp_path / name
+        car.mkdir(exist_ok=True)
+        (car / FURTHEST_RUN_INPUTS_FILE).write_text(f"inputs {name} {share}", "utf-8")
+        (car / FURTHEST_RUN_PATH_FILE).write_text(f"path {name} {share}", "utf-8")
+        record = {"compare": COMPARE_SHARE, "share": share, "checkpoints": 2, **more}
+        (car / FURTHEST_RUN_RECORD_FILE).write_text(json.dumps(record), "utf-8")
+
+    def kept() -> dict[str, Any]:
+        return json.loads((root / FURTHEST_RUN_RECORD_FILE).read_text("utf-8"))
+
+    write_run("lg-m01", 0.41)
+    write_run("lg-m02", 0.63)
+    aggregator._keep_furthest_run()
+    # The furthest of the two, its inputs and path with it, and nothing half-written left.
+    assert kept() == {"compare": COMPARE_SHARE, "share": 0.63, "checkpoints": 2, "member": "lg-m02"}
+    assert (root / FURTHEST_RUN_INPUTS_FILE).read_text("utf-8") == "inputs lg-m02 0.63"
+    assert (root / FURTHEST_RUN_PATH_FILE).read_text("utf-8") == "path lg-m02 0.63"
+    assert not [path.name for path in root.iterdir() if path.name.endswith(".tmp")]
+    # A car that gets further than before, but not as far as the league's: left where it is.
+    write_run("lg-m01", 0.55)
+    aggregator._keep_furthest_run()
+    assert kept()["member"] == "lg-m02"
+    # One that gets further than every run so far is copied.
+    write_run("lg-m01", 0.7)
+    aggregator._keep_furthest_run()
+    assert kept()["member"] == "lg-m01" and kept()["share"] == 0.7
+    assert (root / FURTHEST_RUN_INPUTS_FILE).read_text("utf-8") == "inputs lg-m01 0.7"
+    # The cars' own rule decides: on a no-lap map checkpoints first, then metres.
+    write_run("lg-m02", 0.1, compare=COMPARE_CHECKPOINTS, checkpoints=3, line_m=50.0)
+    aggregator._keep_furthest_run()
+    assert kept()["member"] == "lg-m02" and kept()["compare"] == COMPARE_CHECKPOINTS
+    write_run("lg-m01", 0.9, compare=COMPARE_CHECKPOINTS, checkpoints=2, line_m=900.0)
+    aggregator._keep_furthest_run()
+    assert kept()["member"] == "lg-m02"
+
+
 def test_a_league_stalls_after_enough_minutes_without_a_faster_champion(tmp_path: Path) -> None:
     pytest.importorskip("torch")
     clock, lines = [0.0], []
@@ -638,8 +685,10 @@ def test_records_made_before_new_kill_blocks_are_set_aside(tmp_path: Path) -> No
     league_files = (
         league.BOARD_RECORD_FILE, league.BOARD_STATE_FILE, CHAMPION_ACTOR_FILE,
         BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE,
+        FURTHEST_RUN_RECORD_FILE, FURTHEST_RUN_INPUTS_FILE, FURTHEST_RUN_PATH_FILE,
     )  # fmt: skip
     lap_files = (BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE)
+    lap_files += (FURTHEST_RUN_RECORD_FILE, FURTHEST_RUN_INPUTS_FILE, FURTHEST_RUN_PATH_FILE)
 
     def write_records() -> None:
         for folder, names in [(root, league_files)] + [

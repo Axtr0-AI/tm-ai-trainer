@@ -361,6 +361,68 @@ def test_a_champions_own_lap_from_the_start_is_shown_when_it_is_the_fastest(
     assert record.champion_lap is None
 
 
+def test_before_any_finish_the_furthest_run_is_shown_and_offered_for_copying(
+    tmp_path: Path,
+) -> None:
+    from tmrl_speedrun.panel_records import (
+        BEST_LAP_INPUTS,
+        BEST_LAP_RECORD,
+        FURTHEST_RUN_INPUTS,
+        FURTHEST_RUN_LABEL,
+        FURTHEST_RUN_RECORD,
+        furthest_tile,
+        furthest_words,
+        read_furthest_record,
+    )
+    from tmrl_speedrun.tickgym_environment import (
+        FURTHEST_RUN_INPUTS_FILE,
+        FURTHEST_RUN_RECORD_FILE,
+    )
+
+    # The panel reads the files under the names the cars write them.
+    assert (FURTHEST_RUN_RECORD, FURTHEST_RUN_INPUTS) == (
+        FURTHEST_RUN_RECORD_FILE, FURTHEST_RUN_INPUTS_FILE
+    )  # fmt: skip
+    on_the_line = {"compare": "share_of_line", "share": 0.634, "line_m": 950.0, "checkpoints": 5,
+                   "race_ms": 31_250}  # fmt: skip
+    # The Training page's tile: how far, and the last 20 laps' average under it.
+    assert furthest_tile(on_the_line, 0.41) == (
+        "63%", "of the lap, checkpoint 5, the furthest yet  ·  last 20 average 41%"
+    )  # fmt: skip
+    assert furthest_tile(on_the_line, None) == ("63%", "of the lap, checkpoint 5, the furthest yet")
+    assert furthest_words(on_the_line | {"checkpoints": 0}) == ("63%", "of the lap")
+    # A no-lap map's: its checkpoints, then the metres along the trail it was measured on.
+    trail = {"compare": "checkpoints_then_metres", "share": 0.9, "line_m": 1234.0,
+             "checkpoints": 3, "line": {"kind": "the trail", "trail_version": 7}}  # fmt: skip
+    assert furthest_words(trail) == ("checkpoint 3", "1,234 m along the trail (version 7)")
+    assert furthest_words(trail | {"checkpoints": 0}) == ("1,234 m", "along the trail (version 7)")
+    for odd in ({}, None, {"share": "far"}, on_the_line | {"checkpoints": True}):
+        assert furthest_tile(odd, 0.5) is None
+
+    # The Maps page: a map where nothing finished offers its furthest run, under its label.
+    tracks = [_track("city", "City", "abc.Map.Gbx", "uid-city")]
+    near = _run(tmp_path, "city-1", champion_ms=None)
+    far = _run(tmp_path, "city-2", champion_ms=None)
+    for folder, share in ((near, 0.41), (far, 0.634)):
+        kept = on_the_line | {"share": share}
+        (folder / FURTHEST_RUN_RECORD).write_text(json.dumps(kept), encoding="utf-8")
+        (folder / FURTHEST_RUN_INPUTS).write_text(f"0 accel 1 # {share}\n", encoding="utf-8")
+    assert read_furthest_record(far)["share"] == 0.634 and read_furthest_record(tmp_path) == {}
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    run = record.furthest_run
+    assert record.fastest_inputs is None and run is not None
+    assert (run.run, run.source, run.seconds) == ("city-2", FURTHEST_RUN_LABEL, 31.25)
+    assert run.source == "furthest run (did not finish)"
+    assert run.progress == "63% of the lap, checkpoint 5"
+    assert run.path == far / FURTHEST_RUN_INPUTS
+    # Once a run of the map has a finished lap kept, the fastest lap is what is offered.
+    (near / BEST_LAP_RECORD).write_text(json.dumps({"finish_ms": 52_000}), "utf-8")
+    (near / BEST_LAP_INPUTS).write_text("0 accel 1\n", encoding="utf-8")
+    (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    assert record.furthest_run is None and record.fastest_inputs is not None
+    assert record.fastest_inputs.source == "fastest training lap"
+
+
 def test_a_live_game_run_belongs_to_the_map_of_its_track(tmp_path: Path) -> None:
     _run(tmp_path, "main", champion_ms=50000.0, map_file=None, track="city")
     record = map_records([_track("city", "City", "abc.Map.Gbx", "uid")], scan_runs(tmp_path))[0]

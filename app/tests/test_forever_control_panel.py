@@ -630,3 +630,32 @@ def test_a_learner_the_system_ended_is_said_to_have_run_out_of_memory(tmp_path: 
     # The league says it in those words for a learner ended by SIGKILL (-9, or 137 from WSL).
     source = (ROOT / "tools" / "train_forever.py").read_text(encoding="utf-8")
     assert "learner.returncode in KILLED_EXIT_CODES" in source and "OUT_OF_MEMORY_WORDS" in source
+
+
+def test_the_maps_page_names_a_furthest_run_for_what_it_is(tmp_path: Path) -> None:
+    import types
+
+    from tmrl_speedrun.panel_records import FURTHEST_RUN_LABEL, LapFile
+
+    inputs = tmp_path / "furthest-run-inputs.txt"
+    inputs.write_text("# TICK inputs\n0 press up\n2.5 rel up\n", encoding="utf-8")
+    furthest = LapFile(inputs, 31.25, "city-2", FURTHEST_RUN_LABEL, "63% of the lap, checkpoint 5")
+    lap = LapFile(inputs, 17.75, "city-1", "fastest training lap")
+    # Shown by how far it got, not by when it ended; a finished lap by its time.
+    assert panel.lap_shown(furthest) == "63% of the lap, checkpoint 5"
+    assert panel.lap_shown(lap) == "17.750 s"
+    # Copying it says what was copied.
+    copied: list[str] = []
+    note = types.SimpleNamespace(text="", configure=lambda **kw: setattr(note, "text", kw["text"]))
+    view = types.SimpleNamespace(
+        root=types.SimpleNamespace(
+            clipboard_clear=copied.clear, clipboard_append=copied.append,
+            update_idletasks=lambda: None,
+        ),
+        lap_copy_note=note,
+    )  # fmt: skip
+    panel.ControlPanel.copy_lap_inputs(view, furthest, "City")
+    assert copied == [inputs.read_text(encoding="utf-8")]
+    assert note.text.startswith("Copied the furthest run (did not finish) on City (2 lines).")
+    panel.ControlPanel.copy_lap_inputs(view, lap, "City")
+    assert note.text.startswith("Copied the 17.750 s lap on City (2 lines).")

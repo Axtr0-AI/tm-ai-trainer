@@ -79,6 +79,71 @@ BEST_LAP_RECORD_FILE = "best-lap.json"
 # Where the car was at each decision of that lap (x,y,z per line): the control panel
 # draws it on its map of the track.
 BEST_LAP_PATH_FILE = "best-lap-path.csv"
+# The furthest a car got in a race that did not finish, before it ever finished a lap
+# (``_note_furthest``): its inputs, its path and a record written last, as for the fastest
+# lap, so that the run can be watched in TICK while no car finishes yet.
+FURTHEST_RUN_INPUTS_FILE = "furthest-run-inputs.txt"
+FURTHEST_RUN_RECORD_FILE = "furthest-run.json"
+FURTHEST_RUN_PATH_FILE = "furthest-run-path.csv"
+# How two furthest runs are compared (the record's "compare"): on a fixed line (a track made
+# from a driven lap) by the share of it reached; on a no-lap map, whose trail grows and
+# changes under the cars, by the checkpoints taken, then the metres along the race's line.
+COMPARE_SHARE = "share_of_line"
+COMPARE_CHECKPOINTS = "checkpoints_then_metres"
+
+
+def furthest_key(record: Any) -> tuple[str, tuple[float, ...]] | None:
+    """How far a furthest run's record says it got, as (how it is compared, what is
+    compared); ``None`` for a record that is not one. Two records compare only when they
+    are compared the same way."""
+
+    if not isinstance(record, dict):
+        return None
+    values: list[float] = []
+    by_checkpoints = record.get("compare") == COMPARE_CHECKPOINTS
+    for name in ("checkpoints", "line_m") if by_checkpoints else ("share",):
+        value = record.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(value):
+            return None
+        values.append(float(value))
+    return str(record.get("compare")), tuple(values)
+
+
+def further_than(new: Any, old: Any) -> bool:
+    """Whether the run recorded ``new`` got further than ``old`` (any run beats none, or
+    one compared another way)."""
+
+    new_key, old_key = furthest_key(new), furthest_key(old)
+    if new_key is None:
+        return False
+    return old_key is None or old_key[0] != new_key[0] or new_key[1] > old_key[1]
+
+
+def ended_by(result: Any) -> str:
+    """Why a race that did not finish ended, in a few words."""
+
+    info = result.info
+    if info.get("kill_block"):
+        return f"kill block '{info['kill_block']}'"
+    for flag, words in (
+        ("missed_checkpoint", "a checkpoint missed"),
+        ("wrong_checkpoint", "a checkpoint out of order"),
+        ("fell_past_trail", "a fall past the trail's end"),
+        ("fell_below_route", "a fall below the route"),
+        ("frontier_time_up", "its time past the trail's end"),
+        ("race_time_up", "its time"),
+    ):
+        if info.get(flag):
+            return words
+    return {
+        "episode_timeout": "its time",
+        "stuck": "stuck",
+        "sustained_backward": "driving backwards",
+    }.get(str(result.reason), str(result.reason or "the race's end"))
+
+
 # tickgym's HeldInput and UI-sequence values, kept local so importing this module does not
 # require tickgym.
 _HELD_ACCELERATE = 1
@@ -314,6 +379,11 @@ class TickGymEnvironment:
         self._decisions = 0
         self._path: list[tuple[float, float, float]] = []  # where this race has been
         self._best_lap_ms = self._read_best_lap_ms()
+        # The furthest this race got along its line (``_note_furthest``), and the furthest run
+        # kept so far (its record), and the race last looked at for it.
+        self._race_furthest_m = 0.0
+        self._furthest: dict[str, Any] | None = self._read_kept(FURTHEST_RUN_RECORD_FILE)
+        self._furthest_seen = 0
 
     @property
     def observation_dim(self) -> int:
@@ -439,6 +509,7 @@ class TickGymEnvironment:
         self._terminal_sealed = False
         self._decisions = 0
         self._path = []
+        self._race_furthest_m = 0.0
         return self._with_sight(sample, self.pipeline.reset(self._frame(sample)))
 
     def delay_start(self, ticks: int) -> ResetResult:
@@ -490,12 +561,20 @@ class TickGymEnvironment:
             )
             if block is not None:
                 result = self._entered_kill_block(result, block)
+        if not (result.info.get("fell_below_route") or result.info.get("kill_block")):
+            # The furthest along the line this race got (a car that fell under the line is
+            # not credited with the stretch above it, nor one inside a kill block).
+            self._race_furthest_m = max(
+                self._race_furthest_m, float(result.projection.max_arc_length_m)
+            )
         if result.terminated or result.truncated:
             self._terminal_sealed = True
             # A race continued from a saved point is not a lap driven from the start, and one
             # from a later start (``delay_start``) began with ticks no driver chose.
             if result.reason == "finish" and not self._from_saved_point and not self._delayed_start:
                 self._keep_best_lap(int(result.frame.race_time_ms))
+            else:
+                self._note_furthest(result)
         return result
 
     # ----------------------------------------------------------------------------------
@@ -692,11 +771,30 @@ class TickGymEnvironment:
             self._best_lap_ms is not None and finish_ms >= self._best_lap_ms
         ):
             return
+        try:
+            self._write_kept_run(
+                BEST_LAP_INPUTS_FILE,
+                BEST_LAP_PATH_FILE,
+                BEST_LAP_RECORD_FILE,
+                {"finish_ms": finish_ms},
+            )
+        except Exception as exc:  # keeping a souvenir must never stop training
+            self.log(f"could not save the best lap's inputs: {type(exc).__name__}: {exc}")
+            return
+        self._best_lap_ms = finish_ms
+
+    def _write_kept_run(
+        self, inputs_name: str, path_name: str, record_name: str, record: dict[str, Any]
+    ) -> None:
+        """Keep the race just driven in ``best_lap_dir``: its inputs as a TICK input file, the
+        car's path, and ``record`` (with what the inputs export to, the seed and the map).
+        Each written whole under a name of its own first, then put in place: a reader (the
+        Maps page, the league copying it) sees the old file or the new one, never a part.
+        The record comes last, as it says which race the other two are."""
+
         folder = self.best_lap_dir
-        inputs, path = folder / BEST_LAP_INPUTS_FILE, folder / BEST_LAP_PATH_FILE
-        # Each written whole under a name of its own first, then put in place: a reader (the
-        # Maps page, the league copying the lap) sees the old file or the new one, never a
-        # part. The record comes last, as it says which lap the other two are.
+        assert folder is not None
+        inputs, path = folder / inputs_name, folder / path_name
         scratch_inputs = folder / f".{inputs.name}.{os.getpid()}.tmp"
         scratch_path = folder / f".{path.name}.{os.getpid()}.tmp"
         try:
@@ -707,19 +805,76 @@ class TickGymEnvironment:
             replace_file(scratch_inputs, inputs)
             replace_file(scratch_path, path)
             atomic_json(
-                folder / BEST_LAP_RECORD_FILE,
+                folder / record_name,
                 {
-                    "finish_ms": finish_ms,
+                    **record,
                     "exported_finish_ms": exported,
-                    "inputs": BEST_LAP_INPUTS_FILE,
+                    "inputs": inputs_name,
                     "seed": self.settings.seed,
                     "map_path": str(self.settings.map_path),
                 },
             )
-        except Exception as exc:  # keeping a souvenir must never stop training
+        except BaseException:
             for scratch in (scratch_inputs, scratch_path):
                 with contextlib.suppress(OSError):
                     scratch.unlink(missing_ok=True)
-            self.log(f"could not save the best lap's inputs: {type(exc).__name__}: {exc}")
+            raise
+
+    def _read_kept(self, name: str) -> dict[str, Any] | None:
+        """A record the car keeps in ``best_lap_dir`` (``None`` when it has none)."""
+
+        if self.best_lap_dir is None:
+            return None
+        try:
+            raw = json.loads((self.best_lap_dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    def _note_furthest(self, result: EnvironmentStep) -> None:
+        """Keep the race that just ended without finishing when it got further than any
+        before it (``further_than``), with its inputs, its path and a record last, as the
+        fastest lap is kept: so that, while no car finishes yet, the furthest one can be
+        watched in TICK. Only a race from the real start that a driver drove from its first
+        tick (not one taken up at a saved point, nor one from a later start), and only
+        until the car has finished a lap: from then on its fastest lap is what counts. Only
+        a new furthest is written, so this costs nothing in nearly every race."""
+
+        if (
+            self.best_lap_dir is None
+            or self._furthest_seen == self._episode
+            or result.reason == "finish"
+            or self._from_saved_point
+            or self._delayed_start
+            or self._best_lap_ms is not None
+        ):
             return
-        self._best_lap_ms = finish_ms
+        self._furthest_seen = self._episode  # looked at once (a subclass may end it later)
+        record = self._furthest_record(result)
+        if not further_than(record, self._furthest):
+            return
+        try:
+            self._write_kept_run(
+                FURTHEST_RUN_INPUTS_FILE, FURTHEST_RUN_PATH_FILE, FURTHEST_RUN_RECORD_FILE, record
+            )
+        except Exception as exc:  # keeping a souvenir must never stop training
+            self.log(f"could not save the furthest run's inputs: {type(exc).__name__}: {exc}")
+            return
+        self._furthest = record
+
+    def _furthest_record(self, result: EnvironmentStep) -> dict[str, Any]:
+        """How far a race that did not finish got, measured on the line it was driven on:
+        on a track's fixed line, by the share of it reached."""
+
+        length = float(self.centerline.total_length_m)
+        reached = min(self._race_furthest_m, length)
+        return {
+            "compare": COMPARE_SHARE,
+            "share": round(reached / length, 4) if length > 0 else 0.0,
+            "line_m": round(reached, 1),
+            "checkpoints": int(result.frame.checkpoint_count),
+            "race_ms": int(result.frame.race_time_ms),
+            "reason": str(result.reason),
+            "ended_by": ended_by(result),
+            "line": {"kind": "the track's line", "length_m": round(length, 1)},
+        }

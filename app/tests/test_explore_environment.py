@@ -16,6 +16,7 @@ from tmrl_speedrun import trail
 from tmrl_speedrun.config import load_config
 from tmrl_speedrun.explore_environment import ExploreEnvironment
 from tmrl_speedrun.map_geometry import TMRL_TRAIN_UID
+from tmrl_speedrun.progress import Centerline
 from tmrl_speedrun.types import Action
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -730,6 +731,179 @@ def test_a_lap_from_a_later_start_is_never_kept_as_the_fastest_lap(tmp_path: Pat
     assert sorted(path.name for path in best.iterdir()) == sorted(
         (gym_env.BEST_LAP_RECORD_FILE, gym_env.BEST_LAP_INPUTS_FILE, gym_env.BEST_LAP_PATH_FILE)
     )  # nothing half-written is left
+
+
+# --------------------------------------------------------------------------------------
+# The furthest run: kept while no car has finished yet
+# --------------------------------------------------------------------------------------
+
+
+class SavingGym(StraightGym):
+    """A StraightGym that can save a moment of its race and go back to it."""
+
+    def snapshot(self) -> Any:
+        return (self.tick, self.z, self.moving, self.finish_ms)
+
+    def restore(self, saved: Any) -> None:
+        self.tick, self.z, self.moving, self.finish_ms = saved
+
+    def discard(self, saved: Any) -> None:
+        del saved
+
+
+FURTHEST_FILES = (
+    gym_env.FURTHEST_RUN_RECORD_FILE,
+    gym_env.FURTHEST_RUN_INPUTS_FILE,
+    gym_env.FURTHEST_RUN_PATH_FILE,
+)
+
+
+def _exporting(car: Any) -> list[str]:
+    """Make ``car`` export each race's inputs as a line naming the race; the names of the
+    files it exported to are listed in the list returned."""
+
+    exported: list[str] = []
+
+    def export(path: Path) -> None:
+        exported.append(Path(path).name)
+        Path(path).write_text(f"inputs of race {car._episode}\n", encoding="utf-8")
+
+    car.export_lap = export
+    return exported
+
+
+def _lap_car(config: Any, tmp_path: Path, gym: StraightGym, best: Path) -> Any:
+    """A car on a track's fixed line, as a track made from a driven lap has: 1000 m straight
+    ahead from the start, its checkpoint at 300 m."""
+
+    pytest.importorskip("tickgym")
+    stub = Centerline.from_csv(config.progress.centerline_path)
+    z = np.arange(0.0, 1001.0, 10.0)
+    points = np.column_stack((np.full_like(z, START[0]), np.full_like(z, START[1]), z))
+    line = Centerline(points, (z >= 300.0).astype(np.int64), identity=stub.identity)
+    client = SimpleNamespace(
+        open_map=lambda path: SimpleNamespace(id=3, connect=lambda groups: gym, close=lambda: None)
+    )
+    car = gym_env.TickGymEnvironment(
+        config,
+        gym_env.TickGymSettings(map_path=tmp_path / "track.Map.Gbx", seed=5),
+        centerline=line,
+        client=client,
+        best_lap_dir=best,
+        log=lambda _message: None,
+    )
+    car.start()
+    return car
+
+
+def _furthest(best: Path) -> dict[str, Any]:
+    return json.loads((best / gym_env.FURTHEST_RUN_RECORD_FILE).read_text(encoding="utf-8"))
+
+
+def test_a_race_that_gets_further_than_the_cars_furthest_is_kept_with_its_inputs(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    best = tmp_path / "car"
+    gym = SavingGym(wall_at=200.0)
+    car = _lap_car(config, tmp_path, gym, best)
+    exported = _exporting(car)
+    last = _race(car)[-1]
+    assert last.reason == "stuck"
+    # Kept as the fastest lap is: the inputs and the path each written whole under a name
+    # of their own first, and the record last, saying how far the race got and on what.
+    record = _furthest(best)
+    assert record["compare"] == gym_env.COMPARE_SHARE
+    assert record["share"] == pytest.approx(0.2, abs=0.01)
+    assert record["line_m"] == pytest.approx(200.0, abs=10.0)
+    assert record["checkpoints"] == 0 and record["race_ms"] == last.frame.race_time_ms
+    assert record["reason"] == "stuck" and record["ended_by"] == "stuck"
+    assert record["line"] == {"kind": "the track's line", "length_m": 1000.0}
+    assert record["inputs"] == gym_env.FURTHEST_RUN_INPUTS_FILE and record["seed"] == 5
+    inputs = best / gym_env.FURTHEST_RUN_INPUTS_FILE
+    assert inputs.read_text(encoding="utf-8") == "inputs of race 1\n"
+    path = (best / gym_env.FURTHEST_RUN_PATH_FILE).read_text(encoding="utf-8").splitlines()
+    assert path[0] == "# x,y,z" and float(path[-1].split(",")[2]) == pytest.approx(200, abs=3)
+    assert len(exported) == 1 and exported[0] != gym_env.FURTHEST_RUN_INPUTS_FILE
+    assert sorted(file.name for file in best.iterdir()) == sorted(FURTHEST_FILES)
+    # A race that does not get as far is not kept, and nothing is written for it.
+    gym.wall_at = 100.0
+    assert _race(car)[-1].reason == "stuck"
+    assert _furthest(best)["share"] == record["share"] and len(exported) == 1
+    # One that gets further is, past the checkpoint.
+    gym.wall_at = 450.0
+    _race(car)
+    further = _furthest(best)
+    assert further["share"] == pytest.approx(0.45, abs=0.01) and further["checkpoints"] == 1
+    assert inputs.read_text(encoding="utf-8") == "inputs of race 3\n"
+    # A car started again on the same folder knows how far the run it kept got.
+    again = _lap_car(config, tmp_path, gym, best)
+    exported_again = _exporting(again)
+    gym.wall_at = 300.0
+    _race(again)
+    assert exported_again == [] and _furthest(best) == further
+    # Once the car has finished a lap, its fastest lap is what counts: a race further than
+    # the furthest is no longer kept.
+    gym.wall_at = None
+    assert _race(car)[-1].reason == "finish"
+    assert (best / gym_env.BEST_LAP_RECORD_FILE).is_file()
+    gym.wall_at = 650.0
+    assert _race(car)[-1].reason == "stuck"
+    assert _furthest(best) == further and len(exported) == 3
+
+
+def test_races_from_a_later_start_or_a_saved_point_are_never_kept_as_the_furthest(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    best = tmp_path / "car"
+    gym = SavingGym(wall_at=200.0)
+    car = _lap_car(config, tmp_path, gym, best)
+    exported = _exporting(car)
+    # A test lap from a start variant: its first ticks with the controls let go.
+    car.reset()
+    car.delay_start(3)
+    assert _drive_on(car)[-1].reason == "stuck"
+    assert exported == [] and not best.exists()
+    # A race from the real start, saved on the way: kept.
+    car.reset()
+    steps = [car.step(GAS) for _ in range(5)]
+    point = car.save_point(steps[-1])
+    assert _drive_on(car)[-1].reason == "stuck"
+    assert _furthest(best)["share"] == pytest.approx(0.2, abs=0.01) and len(exported) == 1
+    # Practice from the saved point gets further, but was not driven from the start.
+    gym.wall_at = 500.0
+    car.restore_point(point)
+    assert _drive_on(car)[-1].reason == "stuck"
+    assert _furthest(best)["share"] == pytest.approx(0.2, abs=0.01) and len(exported) == 1
+    car.discard_point(point)
+    # The same distance from the real start is kept.
+    _race(car)
+    assert _furthest(best)["share"] == pytest.approx(0.5, abs=0.01) and len(exported) == 2
+
+
+def test_on_a_no_lap_map_the_furthest_run_is_weighed_by_checkpoints_then_metres(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    best = tmp_path / "car"
+    car = _car(config, tmp_path, StraightGym(), best_lap_dir=best)
+    _exporting(car)
+    kept = []
+    for _ in range(3):
+        _race(car)
+        kept.append(_furthest(best))
+    # Each race is measured on the trail the race before it left, and got further: the
+    # second past the checkpoint, the third as far in checkpoints but more metres along.
+    assert [record["compare"] for record in kept] == [gym_env.COMPARE_CHECKPOINTS] * 3
+    assert [record["checkpoints"] for record in kept] == [0, 1, 1]
+    assert [record["line"]["trail_version"] for record in kept] == [0, 1, 2]
+    assert {record["line"]["kind"] for record in kept} == {"the trail"}
+    assert kept[2]["line_m"] > kept[1]["line_m"] + 150
+    assert kept[0]["ended_by"] == "its time past the trail's end"
+    # The fourth reaches the finish: kept as the fastest lap, and the furthest stays.
+    assert _race(car)[-1].reason == "finish"
+    assert (best / gym_env.BEST_LAP_RECORD_FILE).is_file() and _furthest(best) == kept[2]
 
 
 def test_with_the_ways_on_a_checkpoint_moves_the_trail_and_the_ways_begin_anew(

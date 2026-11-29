@@ -332,6 +332,10 @@ LEAGUE_BEST_RECORD = "league-best.json"
 TRAINING_LAP_LABEL = "fastest training lap"
 CHAMPION_LAP_LABEL = "champion's lap from the start"
 TUNED_LAP_LABEL = "fine-tuned champion"
+# Before any car finishes: the furthest a car got (tickgym_environment's names).
+FURTHEST_RUN_RECORD = "furthest-run.json"
+FURTHEST_RUN_INPUTS = "furthest-run-inputs.txt"
+FURTHEST_RUN_LABEL = "furthest run (did not finish)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +346,67 @@ class LapFile:
     seconds: float
     run: str
     source: str  # in words: where the lap comes from
+    # For a run that did not finish (``seconds`` is when it ended): how far it got, in words.
+    progress: str = ""
+
+
+def furthest_words(record: Any) -> tuple[str, str] | None:
+    """How far a furthest run's record (furthest-run.json) says it got, in words: a short
+    headline ("63%"; on a no-lap map "checkpoint 5", or "40 m" before the first) and the
+    rest ("of the lap, checkpoint 5"). ``None`` for a record that is not one."""
+
+    if not isinstance(record, dict):
+        return None
+    values = [record.get(key) for key in ("share", "line_m", "checkpoints")]
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values):
+        return None
+    numbers = [float(value) for value in values]  # type: ignore[arg-type]
+    share, metres, taken = numbers[0], numbers[1], int(numbers[2])
+    if record.get("compare") == "checkpoints_then_metres":
+        line = record.get("line") if isinstance(record.get("line"), dict) else {}
+        version = line.get("trail_version")
+        along = "along the trail" + (f" (version {version})" if isinstance(version, int) else "")
+        if taken:
+            return f"checkpoint {taken}", f"{metres:,.0f} m {along}"
+        return f"{metres:,.0f} m", along
+    rest = "of the lap" + (f", checkpoint {taken}" if taken else "")
+    return f"{share:.0%}", rest
+
+
+def furthest_tile(record: Any, recent_average: float | None) -> tuple[str, str] | None:
+    """What the "Best training lap" tile shows before the first finish: the furthest run
+    ever, and the furthest the last 20 training laps got on average."""
+
+    words = furthest_words(record)
+    if words is None:
+        return None
+    headline, rest = words
+    second = f"{rest}, the furthest yet"
+    if recent_average is not None:
+        second += f"  ·  last 20 average {recent_average:.0%}"
+    return headline, second
+
+
+def read_furthest_record(root: Path) -> dict[str, Any]:
+    """A run folder's furthest-run record ({} when it has none)."""
+
+    return _read_json(root / FURTHEST_RUN_RECORD)
+
+
+def furthest_run(root: Path, record: RunRecord) -> LapFile | None:
+    """A run's furthest run that did not finish, with its inputs kept (furthest-run.json in
+    its folder: a car's, or a league's, which keeps the furthest of its cars')."""
+
+    kept = _read_json(root / FURTHEST_RUN_RECORD)
+    words = furthest_words(kept)
+    inputs = root / FURTHEST_RUN_INPUTS
+    ended = kept.get("race_ms")
+    if words is None or not inputs.is_file() or not isinstance(ended, int):
+        return None
+    headline, rest = words
+    joined = rest.startswith(("of ", "along "))  # "63% of the lap", "40 m along the trail"
+    progress = f"{headline} {rest}" if joined else f"{headline}, {rest}"
+    return LapFile(inputs, ended / 1000, record.run, FURTHEST_RUN_LABEL, progress=progress)
 
 
 def run_folder(project_root: Path, record: RunRecord) -> Path:
@@ -410,6 +475,8 @@ class MapRecord:
     fastest_inputs: LapFile | None = None  # the fastest lap whose inputs are kept
     # The fastest champion's own lap from the start (with its inputs) of any of its runs.
     champion_lap: LapFile | None = None
+    # Where no run has a finished lap kept: the furthest run that did not finish.
+    furthest_run: LapFile | None = None
 
 
 def fastest_single_lap_s(record: MapRecord) -> float | None:
@@ -476,6 +543,15 @@ def map_records(
         ]
         laps = [lap for run in own for lap in lap_files(project_root, run)] if project_root else []
         champion_laps = [lap for lap in laps if lap.source == CHAMPION_LAP_LABEL]
+        # Only where nothing finished: then the furthest any run got (checkpoints, then share).
+        furthest: list[tuple[tuple[int, float], LapFile]] = []
+        if project_root is not None and not laps:
+            for run in own:
+                lap = furthest_run(run_folder(project_root, run), run)
+                kept = _read_json(run_folder(project_root, run) / FURTHEST_RUN_RECORD)
+                if lap is not None:
+                    reach = (int(kept.get("checkpoints") or 0), float(kept.get("share") or 0.0))
+                    furthest.append((reach, lap))
         records.append(
             MapRecord(
                 name=group[0].name,
@@ -489,6 +565,7 @@ def map_records(
                 champion_lap=(
                     min(champion_laps, key=lambda lap: lap.seconds) if champion_laps else None
                 ),
+                furthest_run=max(furthest, key=lambda pair: pair[0])[1] if furthest else None,
             )
         )
     return sorted(records, key=lambda record: record.name.lower())

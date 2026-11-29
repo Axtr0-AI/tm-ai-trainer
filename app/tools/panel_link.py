@@ -74,7 +74,9 @@ from tmrl_speedrun.panel_records import (  # noqa: E402
     IMPROVING_WITHIN_MIN,
     STUCK_AFTER_MIN,
     ago_words,
+    furthest_tile,
     map_records,
+    read_furthest_record,
     scan_runs,
 )
 
@@ -363,13 +365,18 @@ class PanelSource:
         best_lap = lap_seconds(counters.get("best_training_finish_ms"), nonfinish)
         replay = int(status.get("replay_rows") or 0)
         speed = league.get("combined_speed") if live else None
+        # Before the first finish: the furthest any car got, as on the panel's tile.
+        best_tile = (
+            (f"{best_lap:.3f} s", f"{best_lap - best:+.2f} s against your best")
+            if best_lap is not None
+            else furthest_tile(read_furthest_record(root), None) or ("-", "")
+        )
         tiles = (
             ("Training laps", f"{count('training_episodes'):,}",
              f"{rate:.0%} finished" if isinstance(rate, (int, float)) else ""),
             ("Recent average", "-" if recent is None else f"{recent:.2f} s",
              "recent laps, with exploration"),
-            ("Best training lap", "-" if best_lap is None else f"{best_lap:.3f} s",
-             "" if best_lap is None else f"{best_lap - best:+.2f} s against your best"),
+            ("Best training lap", *best_tile),
             ("Training speed", f"{speed:.0f}x" if isinstance(speed, (int, float)) else "-",
              "against real time" + (f"  ·  {cars} cars" if cars else "")),
             ("Champion tests", f"{count('eval_blocks'):,}",

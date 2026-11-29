@@ -328,3 +328,24 @@ def test_which_old_laps_a_changed_set_of_blocks_still_allows() -> None:
     assert kill_blocks.block_on_path([block], clear) is None
     assert kill_blocks.block_on_path([block], []) is None
     assert kill_blocks.block_on_path([], through) is None
+
+
+def test_a_block_can_be_put_on_the_map_with_no_car_to_read() -> None:
+    # A click on the picture is turned back into the map's own place.
+    view = kill_blocks.PlanView.fit([(0.0, 0.0), (200.0, 100.0)], 440, 440)
+    for x, z in ((0.0, 0.0), (37.5, 80.25), (200.0, 100.0)):
+        back = view.unplace(*view.place(x, z))
+        assert back == pytest.approx((x, z))
+    # The block takes its height and way from the nearest point of the line: a road going
+    # along +x at 30 m up, then turning to +z at 50 m up.
+    line = [(0.0, 30.0, 0.0), (50.0, 30.0, 0.0), (100.0, 30.0, 0.0), (100.0, 50.0, 50.0),
+            (100.0, 50.0, 100.0)]  # fmt: skip
+    along_x = kill_blocks.block_on_map("Block 1", 48.0, 3.0, line)
+    assert along_x is not None and along_x.heading_deg == pytest.approx(90.0)
+    on_road = kill_blocks.block_at_car("x", (48.0, 30.0, 3.0), (1.0, 0.0, 0.0))
+    assert along_x.center == pytest.approx(on_road.center)  # on the road there, not above it
+    along_z = kill_blocks.block_on_map("Block 2", 97.0, 99.0, line, length_m=12.0)
+    assert along_z is not None and along_z.heading_deg == pytest.approx(0.0)
+    assert along_z.length_m == 12.0 and along_z.center[1] > along_x.center[1]
+    # Without a line there is nothing to place it by.
+    assert kill_blocks.block_on_map("Block 3", 0.0, 0.0, [(0.0, 0.0, 0.0)]) is None

@@ -69,6 +69,10 @@ from tmrl_speedrun.tickgym_environment import (
     BEST_LAP_INPUTS_FILE,
     BEST_LAP_PATH_FILE,
     BEST_LAP_RECORD_FILE,
+    FURTHEST_RUN_INPUTS_FILE,
+    FURTHEST_RUN_PATH_FILE,
+    FURTHEST_RUN_RECORD_FILE,
+    further_than,
 )
 from tmrl_speedrun.weight_noise import DEFAULT_SIZES, check_sizes
 
@@ -1087,14 +1091,18 @@ def set_aside_records(
     # The saves before the champion files go with them: a reader falls back to one when the
     # newest file is missing (read_champion_file), and would find the champion set aside.
     backups = tuple(champion_backup(Path(name)).name for name in CHAMPION_FILES)
-    # The champion's own lap from the start goes with the champion (its record first).
+    # The champion's own lap from the start goes with the champion (its record first), and
+    # the furthest run before any finish with the fastest lap.
     champion_lap = (CHAMPION_LAP_RECORD, CHAMPION_LAP_INPUTS)
+    furthest = (FURTHEST_RUN_RECORD_FILE, FURTHEST_RUN_INPUTS_FILE, FURTHEST_RUN_PATH_FILE)
     league_files = (
-        *champion_lap, BOARD_RECORD_FILE, BOARD_STATE_FILE, CHAMPION_ACTOR_FILE,
+        *champion_lap, *furthest, BOARD_RECORD_FILE, BOARD_STATE_FILE, CHAMPION_ACTOR_FILE,
         BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE, RECORD_FILE,
         RECORD_ACTOR_FILE, *backups,
     )  # fmt: skip
-    lap_files = (*champion_lap, BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE)
+    lap_files = (
+        *champion_lap, *furthest, BEST_LAP_RECORD_FILE, BEST_LAP_INPUTS_FILE, BEST_LAP_PATH_FILE,
+    )  # fmt: skip
     has_records = any((root / name).exists() for name in league_files)
     reason = None
     if has_records and blocks:
@@ -1404,6 +1412,7 @@ class LeagueAggregator:
         for name, test in new_tests:
             self._merge_test(name, test)
         self._keep_best_lap()
+        self._keep_furthest_run()
         if now >= self._summary_due and self.note == "training":
             self._summary_due = now + 60.0
             speed = self.combined_speed()
@@ -1532,6 +1541,50 @@ class LeagueAggregator:
                     with contextlib.suppress(OSError):
                         temporary.unlink(missing_ok=True)
             best = time_ms
+
+    def _keep_furthest_run(self) -> None:
+        """Copy the furthest run any member has kept (a race that did not finish, before its
+        car finished a lap: ``TickGymEnvironment._note_furthest``) into the league folder, as
+        the fastest lap is copied (``_keep_best_lap``): only one whose three files were
+        written together and did not change while copied, put in place whole, the record
+        last. Further is the cars' own rule (``further_than``)."""
+
+        try:
+            own: Any = json.loads((self.root / FURTHEST_RUN_RECORD_FILE).read_text("utf-8"))
+        except (OSError, ValueError):
+            own = None
+        for view in self.views:
+            member_root = self.runs_root / view.member.name
+            record_file = member_root / FURTHEST_RUN_RECORD_FILE
+            sources = (member_root / FURTHEST_RUN_INPUTS_FILE, member_root / FURTHEST_RUN_PATH_FILE)
+            before = _one_lap_marks(record_file, *sources)
+            if before is None:
+                continue
+            try:
+                record = json.loads(record_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not further_than(record, own):
+                continue
+            copies: list[tuple[Path, Path]] = []
+            try:
+                for source in sources:
+                    temporary = self.root / f".{source.name}.{os.getpid()}.tmp"
+                    copies.append((temporary, self.root / source.name))
+                    shutil.copyfile(source, temporary)
+                if _one_lap_marks(record_file, *sources) != before:
+                    continue  # the car wrote a run meanwhile
+                for temporary, target in copies:
+                    replace_file(temporary, target)
+                kept = {**record, "member": view.member.name}
+                atomic_json(self.root / FURTHEST_RUN_RECORD_FILE, kept)
+                own = kept
+            except OSError:
+                continue
+            finally:
+                for temporary, _target in copies:
+                    with contextlib.suppress(OSError):
+                        temporary.unlink(missing_ok=True)
 
     # ----------------------------------------------------------------------------------
     # Limits and reporting

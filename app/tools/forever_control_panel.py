@@ -98,6 +98,7 @@ from tmrl_speedrun.kill_blocks import (
     block_at_car,
     block_corners,
     block_from_form,
+    block_on_map,
     form_values,
     game_file,
     kill_blocks_from_json,
@@ -124,7 +125,9 @@ from tmrl_speedrun.panel_records import (
     ago_words,
     champion_trend,
     fastest_single_lap_s,
+    furthest_tile,
     map_records,
+    read_furthest_record,
     scan_runs,
 )
 from tmrl_speedrun.replay_budget import OUT_OF_MEMORY_WORDS
@@ -5120,6 +5123,13 @@ def seconds(value: float | None, digits: int = 2) -> str:
     return "-" if value is None else f"{value:.{digits}f} s"
 
 
+def lap_shown(lap: LapFile) -> str:
+    """A kept lap on the Maps page: its time, or for a run that did not finish how far it
+    got ("63% of the lap, checkpoint 5")."""
+
+    return lap.progress or f"{lap.seconds:.3f} s"
+
+
 def duration(value_s: float | None) -> str:
     if value_s is None:
         return "-"
@@ -5301,11 +5311,18 @@ class KillBlockWindow:
         styled_button(left, "Move to the car", self.move_to_car).pack(
             fill="x", padx=16, pady=(0, 6)
         )
+        styled_button(left, "Add on the map", self.add_on_map).pack(
+            fill="x", padx=16, pady=(0, 6)
+        )
+        styled_button(left, "Move on the map", self.move_on_map).pack(
+            fill="x", padx=16, pady=(0, 6)
+        )
         styled_button(left, "Remove", self.remove).pack(fill="x", padx=16, pady=(0, 6))
         tk.Label(
             left,
             text="'Add at the car' puts a block where your car is in the game, lying along "
-            "the way it faces. Drive or respawn to the spot first.",
+            "the way it faces. 'Add on the map' needs no game: click a spot on the map "
+            "picture, and the block sits on the road there, along it.",
             bg=SURFACE, fg=MUTED, font=(FONT, 9), wraplength=200, justify="left",
         ).pack(anchor="w", padx=16, pady=(2, 14))  # fmt: skip
 
@@ -5335,6 +5352,10 @@ class KillBlockWindow:
         )
         self.canvas.pack(fill="both", expand=True, padx=16, pady=(8, 6))
         self.canvas.bind("<Configure>", lambda _event: self._draw())
+        self.canvas.bind("<Button-1>", self._on_map_click)
+        # "add" or "move" while waiting for a click on the map; the drawing's scale for it.
+        self.placing: str | None = None
+        self.view: PlanView | None = None
         tk.Label(
             right,
             text="Grey: the map's own line. Orange: a lap by the AI of the run on screen. "
@@ -5404,6 +5425,7 @@ class KillBlockWindow:
             )
             return
         view = PlanView.fit(points, width, height)
+        self.view = view
         if len(self.line) > 1:
             flat = [value for x, _y, z in self.line for value in view.place(x, z)]
             canvas.create_line(*flat, fill=INK_2, width=2)
@@ -5489,6 +5511,70 @@ class KillBlockWindow:
             return
         self.say("Reading where your car is in the game ...")
         self.panel.request_car_pose(self._move_here)
+
+    def _road_points(self) -> list[tuple[float, float, float]]:
+        """Where a block picked on the map takes its height and way from: the map's line, or
+        else the lap of the AI shown (a map added with no lap may have only that)."""
+
+        return self.line if len(self.line) > 1 else self.ai_path
+
+    def add_on_map(self) -> None:
+        if len(self.blocks) >= MAX_KILL_BLOCKS:
+            self.say(f"A map can have at most {MAX_KILL_BLOCKS} kill blocks.", error=True)
+            return
+        if not self.apply():
+            return
+        if len(self._road_points()) < 2:
+            self.say(
+                "This map has no line to place a block by yet; use 'Add at the car'.", error=True
+            )
+            return
+        self.placing = "add"
+        self.canvas.configure(cursor="crosshair")
+        self.say("Click on the map picture where the block should go.")
+
+    def move_on_map(self) -> None:
+        if self.selected is None:
+            self.say("Pick a block to move first, or use 'Add on the map'.", error=True)
+            return
+        if not self.apply():
+            return
+        if len(self._road_points()) < 2:
+            self.say("This map has no line to place a block by yet.", error=True)
+            return
+        self.placing = "move"
+        self.canvas.configure(cursor="crosshair")
+        self.say(f"Click on the map picture where '{self.blocks[self.selected].name}' should go.")
+
+    def _on_map_click(self, event: Any) -> None:
+        mode, self.placing = self.placing, None
+        if mode is None or self.view is None:
+            return
+        self.canvas.configure(cursor="")
+        x, z = self.view.unplace(float(event.x), float(event.y))
+        if mode == "move" and self.selected is not None:
+            old = self.blocks[self.selected]
+            moved = block_on_map(
+                old.name, x, z, self._road_points(),
+                length_m=old.length_m, width_m=old.width_m, height_m=old.height_m,
+            )  # fmt: skip
+            if moved is None:
+                return
+            self.blocks[self.selected] = moved
+            self._refresh()
+            self.say(f"Moved '{moved.name}' there. Press Save to keep it.")
+            return
+        block = block_on_map(next_block_name(self.blocks), x, z, self._road_points())
+        if block is None:
+            return
+        self.blocks.append(block)
+        self.selected = len(self.blocks) - 1
+        self._refresh()
+        self.say(
+            f"Added '{block.name}' there: {block.length_m:g} m long, {block.width_m:g} m wide, "
+            "on the road and along it. Change its size or direction on the left, then press "
+            "Save."
+        )
 
     def _pose(self, result: CarPose | str) -> CarPose | None:
         """The car's pose if it was read and the game is on this map; else says why not."""
@@ -6124,12 +6210,18 @@ class ControlPanel:
             "or a fine-tuned champion's, whichever was fastest (From says which). Copy inputs "
             "puts them on the clipboard: paste them into TICK's input editor to watch the lap "
             "or drive against it. The first line sets the race seed the lap was driven with. "
-            "These are simulator laps.",
+            "On a map where no car has finished yet, the furthest run is offered instead: the "
+            "race that got furthest, which did not finish. These are simulator laps.",
             bg=SURFACE, fg=MUTED, font=(FONT, 9), wraplength=1200, justify="left",
         ).pack(anchor="w", padx=16, pady=(2, 4))  # fmt: skip
         self.lap_copy_note = tk.Label(frame, text="", bg=SURFACE, fg=GOOD, font=(FONT, 10))
         self.lap_copy_note.pack(anchor="w", padx=16)
-        laps = [(record, record.fastest_inputs) for record in records if record.fastest_inputs]
+        # Where nothing finished yet: the furthest run, which did not finish (its own label).
+        laps = [
+            (record, record.fastest_inputs or record.furthest_run)
+            for record in records
+            if record.fastest_inputs or record.furthest_run
+        ]
         if not laps:
             tk.Label(
                 frame, text="No lap's inputs are kept yet: a headless run keeps its fastest lap's.",
@@ -6146,14 +6238,15 @@ class ControlPanel:
             ).grid(row=0, column=column, sticky="w", padx=(0, 26), pady=(0, 6))
             grid.grid_columnconfigure(column, weight=weight)
         for index, (record, lap) in enumerate(laps):
+            assert lap is not None
             row = 2 * index + 2
             tk.Frame(grid, bg=GRID, height=1).grid(row=row - 1, column=0, columnspan=4, sticky="ew")
             tk.Label(grid, text=record.name, bg=SURFACE, fg=INK, font=(FONT, 10)).grid(
                 row=row, column=0, sticky="w", padx=(0, 26), pady=6
             )
-            tk.Label(
-                grid, text=f"{lap.seconds:.3f} s", bg=SURFACE, fg=INK, font=(NUMBER_FONT, 12)
-            ).grid(row=row, column=1, sticky="w", padx=(0, 26), pady=6)
+            tk.Label(grid, text=lap_shown(lap), bg=SURFACE, fg=INK, font=(NUMBER_FONT, 12)).grid(
+                row=row, column=1, sticky="w", padx=(0, 26), pady=6
+            )
             tk.Label(
                 grid, text=f"{lap.source}, run {lap.run}", bg=SURFACE, fg=INK_2, font=(FONT, 10)
             ).grid(row=row, column=2, sticky="w", padx=(0, 26), pady=6)
@@ -6181,9 +6274,10 @@ class ControlPanel:
         self.root.clipboard_append(text)
         self.root.update_idletasks()
         lines = sum(1 for line in text.splitlines() if line.strip() and not line.startswith("#"))
+        what = f"the {lap.seconds:.3f} s lap" if not lap.progress else f"the {lap.source}"
         self.lap_copy_note.configure(
-            text=f"Copied the {lap.seconds:.3f} s lap on {map_name} ({lines} lines). Paste it "
-            "into TICK's input editor.",
+            text=f"Copied {what} on {map_name} ({lines} lines). Paste it into TICK's input "
+            "editor.",
             fg=GOOD,
         )
 
@@ -9200,7 +9294,17 @@ class ControlPanel:
             seconds(rolling[-1][1] if rolling else None), "last 20 laps, with exploration"
         )
         best = monitor.best_training_lap_s()
-        if best is None and reached is not None:
+        furthest = (
+            furthest_tile(
+                read_furthest_record(self.run_root), None if reached is None else reached[0]
+            )
+            if best is None
+            else None
+        )
+        if furthest is not None:
+            # No finish yet: the furthest any car got (its run can be copied on the Maps page).
+            self.tiles["Best training lap"].set(*furthest)
+        elif best is None and reached is not None:
             # A driver learning from nothing: show how far round it gets until it finishes.
             self.tiles["Best training lap"].set(
                 f"{reached[1]:.0%}", f"of the lap (last 20 average {reached[0]:.0%})"

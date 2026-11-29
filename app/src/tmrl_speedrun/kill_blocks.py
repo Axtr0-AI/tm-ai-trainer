@@ -427,6 +427,46 @@ class PlanView:
             self.offset_y + (z - self.min_z) * self.scale,
         )
 
+    def unplace(self, px: float, py: float) -> tuple[float, float]:
+        """The map's (x, z) under a point of the drawing: ``place`` the other way round."""
+
+        return (
+            self.min_x + (px - self.offset_x) / self.scale,
+            self.min_z + (py - self.offset_y) / self.scale,
+        )
+
+
+def block_on_map(
+    name: str,
+    x: float,
+    z: float,
+    path: Sequence[Sequence[float]],
+    *,
+    length_m: float = DEFAULT_LENGTH_M,
+    width_m: float = DEFAULT_WIDTH_M,
+    height_m: float = DEFAULT_HEIGHT_M,
+) -> KillBlock | None:
+    """A block at a spot picked on the map from above, with no car to read: its height and
+    the way it lies come from the nearest point of ``path`` (the map's line, or a lap's
+    path), so it sits on the road there and lies along it. None without a path of at least
+    two points to take them from."""
+
+    points = [tuple(float(value) for value in point[:3]) for point in path]
+    if len(points) < 2:
+        return None
+    nearest = min(
+        range(len(points)), key=lambda i: (points[i][0] - x) ** 2 + (points[i][2] - z) ** 2
+    )
+    before = points[max(nearest - 1, 0)]
+    after = points[min(nearest + 1, len(points) - 1)]
+    forward = (after[0] - before[0], 0.0, after[2] - before[2])
+    if forward[0] == 0.0 and forward[2] == 0.0:
+        forward = (0.0, 0.0, 1.0)
+    return block_at_car(
+        name, (x, points[nearest][1], z), forward,
+        length_m=length_m, width_m=width_m, height_m=height_m,
+    )  # fmt: skip
+
 
 # --------------------------------------------------------------------------------------
 # The blocks as the game plugin shows them
