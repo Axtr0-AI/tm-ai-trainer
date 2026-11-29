@@ -730,7 +730,7 @@ def test_iqn_is_a_third_method_offered_for_a_gpu_league_only() -> None:
     assert panel.METHOD_IQN == trainer_tool.METHOD_IQN  # the trainer's own word for it
     assert panel.methods_for(panel.BACKEND_GPU_LEAGUE) == [
         panel.METHOD_QRSAC, panel.METHOD_TQC, panel.METHOD_IQN, panel.METHOD_RAINBOW,
-        panel.METHOD_CROSSQ, panel.METHOD_REDQ, panel.METHOD_PPO,
+        panel.METHOD_CROSSQ, panel.METHOD_REDQ, panel.METHOD_PPO, panel.METHOD_HANDOVER,
     ]  # fmt: skip
     for backend in (panel.BACKEND_LIVE, panel.BACKEND_TICKGYM, panel.BACKEND_LEAGUE):
         assert panel.METHOD_IQN not in panel.methods_for(backend), backend

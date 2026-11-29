@@ -310,6 +310,28 @@ replay size, a running average, detour and noise scouts, practice, forced start 
 kill blocks when training stalls and SimBa, and it starts from scratch or from another PPO
 league.
 
+**IQN + SAC (experimental)** is offered for a new GPU league from scratch. It is not a learner
+of its own but four steps in a row, all started by one press of *Start training*:
+1. a QR-SAC league `<run>-sac` learns the map for 105 minutes;
+2. an IQN league `<run>-iqn` learns it for 105 minutes;
+3. IQN's driving is copied into a QR-SAC driver (about half an hour): the copy drives its own
+   laps and learns which choice the IQN driver would make for what it sees. Only the AI's own
+   driving is used;
+4. the league `<run>` itself starts from that copy with the critics of step 1, and trains on
+   as an ordinary QR-SAC league (with the temperature held, `-slow-fixedtemp` recipes).
+
+The stop rule on the Settings tab applies to step 4 only. *Stop* ends the step that is
+running, and *Start training* carries on with it (a league step gets the minutes it has
+left). If IQN finds no lap, or the copy cannot be made, step 4 starts from step 1's champion
+instead and the log says so. The panel's log shows each step's lines, marked `[step 1 SAC]`,
+`[step 2 IQN]` or `[step 3 copy]`; the step leagues are runs of their own on the map, and
+`runs/handover/<run>/handover.json` keeps which steps are done. In tests on three maps (100
+real laps each), the league after the copy was 0.07 to 0.21 s faster than the same QR-SAC
+league given the same 60 minutes from its own champion; that is not the same total time (the
+IQN league and the copying come on top), and it has not been compared over many hours. It
+takes the reward chosen on the Settings tab on plain layers, with no recipe of your own and
+no forced start pedals.
+
 The defaults are the tested setup: leave them alone unless you want to experiment. The
 settings apply when a new run or league is made, so a run that exists keeps what it was
 made with (only the stop rule, the CPU threads, the kill blocks when training stalls and

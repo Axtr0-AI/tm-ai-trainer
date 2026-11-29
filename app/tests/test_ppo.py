@@ -1077,7 +1077,11 @@ def test_ppo_is_offered_for_a_gpu_league_only_and_starts_one(
         "PPO (experimental; fast first laps, not faster in longer runs)"
     )
     assert panel.METHOD_PPO == trainer.METHOD_PPO  # the trainer's own word for it
-    assert panel.methods_for(panel.BACKEND_GPU_LEAGUE)[-1] == panel.METHOD_PPO
+    # PPO comes after the other experimental learners; only IQN + SAC (steps, not a learner)
+    # follows it.
+    assert panel.methods_for(panel.BACKEND_GPU_LEAGUE)[-2:] == [
+        panel.METHOD_PPO, panel.METHOD_HANDOVER
+    ]  # fmt: skip
     for backend in (panel.BACKEND_LIVE, panel.BACKEND_TICKGYM, panel.BACKEND_LEAGUE):
         assert panel.METHOD_PPO not in panel.methods_for(backend), backend
     # PPO teaches QR-SAC's driver and takes QR-SAC's recipes, as CrossQ and REDQ do.

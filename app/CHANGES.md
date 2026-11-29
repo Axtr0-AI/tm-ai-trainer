@@ -1,5 +1,11 @@
 # What's new
 
+## 0.6 (2026-11-29)
+- New learning method, IQN + SAC (experimental, Advanced tab, GPU league from scratch): one Start runs a QR-SAC league, then an IQN league, then copies IQN's driving into QR-SAC, and the league trains on from that copy. Stop and Start carry on with the step that was running.
+- A PC that sleeps in the middle of training no longer gets its learner stopped as "frozen", and champion numbers keep counting after a kill-block change (the fine-tuner files its work by them).
+- The control panel keeps refreshing after an unexpected error (it is written to runs/forever/control-panel-errors.log), "Reset to defaults" keeps your map, run, PB and new-run choices, and the panel and PANEL_LINK never overwrite each other's half-saved settings.
+- The website helper ignores one odd message from the site instead of dropping the connection.
+
 ## 0.5.4 (2026-11-28)
 - Before any car finishes a lap, the trainer keeps the furthest run with its inputs: the Training page and the website show how far it got (share of the lap and checkpoint), and the Maps page lets you copy it into TICK to watch where it gets stuck.
 - Kill blocks can be added without the game: in the Kill blocks window, press "Add on the map" and click a spot on the map picture. The block sits on the road there and lies along it. "Move on the map" moves the chosen block the same way.

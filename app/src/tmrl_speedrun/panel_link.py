@@ -882,14 +882,15 @@ class Link:
                 raw = socket.recv(timeout=1.0)
             except TimeoutError:
                 continue
-            if not isinstance(raw, str):
-                raise LinkError("The site sent something that is not a command.")
-            try:
-                command = parse_command(json.loads(raw))
-            except (ValueError, RecursionError):
-                command = None
+            command = None
+            if isinstance(raw, str):  # the site sends text only; anything else is not a command
+                try:
+                    command = parse_command(json.loads(raw))
+                except (ValueError, RecursionError):  # RecursionError: nested past any limit
+                    command = None
             if command is None:
-                # Not one of the four commands: it is not acted on, and not answered.
+                # Not one of the four commands: it is not acted on, and not answered. One odd
+                # message never ends the helper: a stop must still get through after it.
                 self.say("Ignored a message from the site that is not a known command.")
                 continue
             # A person presses a button now and then. A site that sends a stream of commands

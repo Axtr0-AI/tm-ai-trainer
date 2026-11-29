@@ -227,7 +227,11 @@ def test_a_learner_that_has_not_written_yet_or_keeps_writing_is_not_frozen(
     status = tmp_path / "learner-status.json"
     status.write_text("old session", encoding="utf-8")  # left from an earlier session
     clock = [0.0]
-    watch = league.LearnerWatch(status, frozen_s=240.0, clock=lambda: clock[0])
+    # Looked at only now and then here, not every half second as the controller does: the
+    # gaps between looks are not sleeps of the PC (jump_s; that rule has its own test).
+    watch = league.LearnerWatch(
+        status, frozen_s=240.0, jump_s=float("inf"), clock=lambda: clock[0]
+    )
     clock[0] = 3_600.0  # an hour loading its replay: no first write yet, so not frozen
     assert watch.quiet_minutes() is None
     status.write_text("first write of this session", encoding="utf-8")
@@ -247,6 +251,63 @@ def test_a_learner_that_has_not_written_yet_or_keeps_writing_is_not_frozen(
     clock[0] += 7_200.0
     fresh.skip_time(7_190.0)
     assert fresh.quiet_minutes() is None
+
+
+def _look_for(watch: Any, clock: list[float], seconds: float) -> float | None:
+    """Ask the learner watch every half second for ``seconds``, as the controller's passes
+    do; what the last look says (every look before it must have said nothing)."""
+
+    said = None
+    for _pass in range(round(seconds / 0.5)):
+        assert said is None
+        clock[0] += 0.5
+        said = watch.quiet_minutes()
+    return said
+
+
+def test_a_sleep_in_the_middle_of_a_pass_is_not_taken_for_a_frozen_learner(
+    tmp_path: Path,
+) -> None:
+    # The controller's pass: JumpWatch at the top (then skip_time), the cars' logs read,
+    # then the learner watch asked. Here the PC sleeps while the logs are read, so the top
+    # of the same pass saw nothing and only the next pass's top sees the gap.
+    status = tmp_path / "learner-status.json"
+    clock = [0.0]
+    watch = league.LearnerWatch(status, frozen_s=240.0, clock=lambda: clock[0])
+    status.write_text("first write of this session", encoding="utf-8")
+    assert watch.quiet_minutes() is None
+    assert _look_for(watch, clock, 0.5) is None
+    clock[0] += 3 * 3600.0  # asleep while the pass read the logs
+    assert watch.quiet_minutes() is None  # the same pass: the watch saw its own gap
+    clock[0] += 0.5
+    watch.skip_time(3 * 3600.0 + 0.5)  # the next pass's top sees the same sleep
+    assert watch.quiet_minutes() is None
+    # Not left out twice: a learner that stays silent after the wake is still called
+    # frozen 240 s after it, not three hours later.
+    assert _look_for(watch, clock, 239.5) == pytest.approx(4.0)
+    # The other way round: the controller noticed the sleep first, and the watch's own
+    # look afterwards does not leave it out again.
+    other = league.LearnerWatch(status, frozen_s=240.0, clock=lambda: clock[0])
+    status.write_text("written again", encoding="utf-8")
+    assert other.quiet_minutes() is None
+    clock[0] += 5 * 3600.0
+    other.skip_time(5 * 3600.0)
+    assert _look_for(other, clock, 240.0) == pytest.approx(4.0)
+    # Passes that come at their usual pace leave nothing out.
+    steady = league.LearnerWatch(status, frozen_s=240.0, clock=lambda: clock[0])
+    status.write_text("and again", encoding="utf-8")
+    assert steady.quiet_minutes() is None
+    assert _look_for(steady, clock, 240.0) == pytest.approx(4.0)
+
+
+def test_champion_numbers_carry_on_after_a_set_aside(tmp_path: Path) -> None:
+    board = league.FileChampionBoard(tmp_path)
+    aside = tmp_path / league.SET_ASIDE_FOLDER / "2026-11-18-084249"
+    aside.mkdir(parents=True)
+    (aside / league.BOARD_RECORD_FILE).write_text(json.dumps({"sequence": 67}), "utf-8")
+    assert board._last_sequence(None) == 67
+    assert board._last_sequence({"sequence": 3}) == 67
+    assert board._last_sequence({"sequence": 70}) == 70
 
 
 def test_ending_the_learner_in_wsl_names_only_its_own_folder(

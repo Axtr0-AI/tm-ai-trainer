@@ -957,6 +957,13 @@ def check_source_critics(
     )  # fmt: skip
 
 
+def _load_saved(data: bytes) -> Any:
+    """A saved state from its bytes, read so that the file cannot run code (safe_load.py),
+    as the learner and the cars read their saved states."""
+
+    return load_state(io.BytesIO(data))
+
+
 def _shapes(weights: Any) -> dict[str, tuple[int, ...]] | None:
     if not isinstance(weights, dict):
         return None
@@ -1323,6 +1330,12 @@ def settings_from_args(args: argparse.Namespace) -> ForeverSettings:
 
 
 def command_train(args: argparse.Namespace) -> int:
+    if getattr(args, "handover", False):
+        # IQN + SAC: the steps run as processes of their own (tools/handover.py), so this
+        # one takes no lock and starts no car itself.
+        import handover
+
+        return handover.run_from_trainer(args.run_name, getattr(args, "words", ()))
     settings = settings_from_args(args)
     root = settings.run_root
     league_spec = read_league_spec(root / RUN_FILE)
@@ -2269,12 +2282,26 @@ def describe_learner(root: Path) -> str | None:
     status = read_learner_status(root)
     if status is None:
         return None
-    return (
+    line = (
         f"[learner] {status.get('updates', 0)} updates "
         f"({status.get('updates_per_s', 0.0):.1f}/s, "
         f"{status.get('samples_per_s', 0.0):,.0f} samples/s), rows in "
         f"{status.get('rows_per_s', 0.0):,.0f}/s, replay {status.get('replay_rows', 0):,}"
     )
+    # Said only while they matter: a learner's critic warm-up still under way, and rows the
+    # learner left out for looking further ahead than its recipe (older learners write
+    # neither).
+    warmup_left = status.get("critic_warmup_left")
+    if _whole_count(warmup_left) and warmup_left > 0:
+        line += f", critic warm-up {warmup_left:,} updates left"
+    dropped = status.get("long_rows_dropped")
+    if _whole_count(dropped) and dropped > 0:
+        line += f", {dropped:,} rows left out for looking too far ahead"
+    return line
+
+
+def _whole_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def noise_scout_arguments(shared: SharedLearnerSpec, index: int, cars: int) -> list[str]:
@@ -2548,6 +2575,20 @@ def create_league(
         shared_learner=shared,
     )
     configs = load_league_configs(spec, track)
+    # Cars of an earlier league of the same name (its folder deleted by hand, its cars'
+    # not) would be resumed as they were, with their old map and recipe.
+    left = [
+        member.name
+        for member in members
+        if read_run_config(run_root(member.name)) is not None
+        or any((run_root(member.name) / name).exists() for name in (STATE_FILE, STATE_BACKUP_FILE))
+    ]
+    if left:
+        raise SystemExit(
+            f"cars of an earlier league named '{root.name}' are still in runs/forever "
+            f"({', '.join(left[:3])}{', ...' if len(left) > 3 else ''}), and this league's "
+            "cars would carry on from them. Pick a new --run-name, or move those folders away"
+        )
     if iqn is not None:
         problems = recipe_problems(configs[members[0].config], iqn)
         if problems:
@@ -4260,6 +4301,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     train.add_argument(
+        "--handover",
+        action="store_true",
+        help=(
+            "IQN + SAC (experimental), for a NEW GPU league from scratch: a QR-SAC league "
+            "<run>-sac, then an IQN league <run>-iqn, then IQN's driving copied into QR-SAC, "
+            "then the league <run> from that copy (tools/handover.py); the limits apply to "
+            "the last step only"
+        ),
+    )
+    train.add_argument("--handover-sac-minutes", type=float, default=None, help=argparse.SUPPRESS)
+    train.add_argument("--handover-iqn-minutes", type=float, default=None, help=argparse.SUPPRESS)
+    train.add_argument("--handover-iqn-config", default=None, help=argparse.SUPPRESS)
+    train.add_argument("--handover-iqn-cars", default=None, help=argparse.SUPPRESS)
+    train.add_argument("--handover-copy-rounds", type=int, default=None, help=argparse.SUPPRESS)
+    train.add_argument(
         "--reward-dt",
         choices=REWARD_DT_CHOICES,
         default=None,
@@ -4401,7 +4457,9 @@ def main(argv: list[str] | None = None) -> int:
     to be carried on, 1 (or any other) when it failed."""
 
     os.chdir(PROJECT_ROOT)
-    args = build_parser().parse_args(argv)
+    words = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(words)
+    args.words = words  # as given: what IQN + SAC builds its steps' commands from
     # On a PC with more than one NVIDIA card: the card its setup chose and tested, for this
     # process and everything it starts (the learner, the cars). ``this_pc.ThisPC.use_card``.
     THIS_PC.use_card()

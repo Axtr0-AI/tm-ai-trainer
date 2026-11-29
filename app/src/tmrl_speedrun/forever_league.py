@@ -163,6 +163,13 @@ STALL_REASON = "no faster champion"
 # write for 27 minutes while the cars drove its last driver). The block step's trials use
 # the same rule (tools/auto_detour.py).
 FROZEN_LEARNER_S = 240.0
+# The words that end the stop reason of a league that stopped for a frozen learner
+# (tools/train_forever.py). The settings queue of the project this trainer came from looks
+# for them in the league's status file to start such a league again.
+FROZEN_STOP_WORDS = "seems frozen"
+# The note a league's status file carries from the moment it decides to stop until its cars
+# and learner have saved and ended (tools/train_forever.py). The control panel reads it.
+STOPPING_NOTE = "stopping"
 # A pass of the controller's loop, or a car's look at the controller's heartbeat, that comes
 # this much later than the one before means the PC was asleep (or the process was held up
 # just as long). The controller's loop passes every half second or so.
@@ -748,7 +755,7 @@ def read_champion_file(path: Path, log: Callable[[str], None] = print) -> tuple[
     backup = champion_backup(path)
     problem: Exception
     try:
-        payload = retry_while_busy(lambda: load_state(path))
+        payload = retry_while_busy(lambda: load_champion_payload(path))
     except _NOT_A_BROKEN_FILE:
         raise
     except Exception as exc:  # a cut-off file: torch raises many kinds for one
@@ -760,7 +767,7 @@ def read_champion_file(path: Path, log: Callable[[str], None] = print) -> tuple[
             return path, payload
         problem = ValueError(f"{path.name} does not hold a saved driver")
     try:
-        older = retry_while_busy(lambda: load_state(backup))
+        older = retry_while_busy(lambda: load_champion_payload(backup))
     except _NOT_A_BROKEN_FILE:
         raise
     except Exception:
@@ -914,6 +921,22 @@ class FileChampionBoard:
         _read, payload = read_champion_file(self.root / BOARD_STATE_FILE)
         return payload["learner"], payload["record"]
 
+    def _last_sequence(self, current: dict[str, Any] | None) -> int:
+        """The highest champion number this league has given: the board's, and those of
+        the champions set aside after a kill-block change. The fine-tune and the block step
+        file their work by this number (tools/auto_polish.py, tools/auto_detour.py), so it
+        must not start again at 1 after a set-aside (a league went from 67 back to 1 on 18
+        November)."""
+
+        numbers = [int((current or {}).get("sequence", 0))]
+        for record_file in (self.root / SET_ASIDE_FOLDER).glob(f"*/{BOARD_RECORD_FILE}"):
+            try:
+                raw = json.loads(record_file.read_text(encoding="utf-8"))
+                numbers.append(int(raw.get("sequence", 0)))
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        return max(numbers)
+
     def publish(
         self,
         *,
@@ -949,7 +972,7 @@ class FileChampionBoard:
                 "member": member,
                 "time_ms": float(time_ms),
                 "protocol": protocol,
-                "sequence": int((recorded or {}).get("sequence", 0)) + 1,
+                "sequence": self._last_sequence(recorded) + 1,
                 "published_at_utc": _now_utc(),
                 "time_semantics": TIME_SEMANTICS,
             }
@@ -1918,6 +1941,13 @@ class ControllerWatch:
         return True
 
 
+def load_champion_payload(path: Path) -> Any:
+    """What one champion file holds, read so that the file cannot run code (safe_load.py).
+    A champion file only holds weights, numbers and text, which the safe loader takes."""
+
+    return load_state(path)
+
+
 class LearnerWatch:
     """Notice a league's shared learner that has stopped working but not exited.
 
@@ -1930,6 +1960,14 @@ class LearnerWatch:
 
     Only a change of the file counts, never its time stamp against this side's clock: the
     learner may write it from WSL, whose clock need not agree.
+
+    Time in which the PC slept is not the learner's silence. The controller says so with
+    ``skip_time`` when it notices a sleep at the top of its loop, but a sleep in the middle
+    of a pass (while it reads the cars' logs) is only noticed there on the next pass, after
+    this watch was asked in the same pass. So the watch also notices its own gaps, as the
+    cars' ``ControllerWatch`` does: a call that comes more than ``jump_s`` after the one
+    before leaves that gap out. Time already left out one way is not left out again the
+    other way, so a learner that really froze is still noticed ``frozen_s`` after the wake.
     """
 
     def __init__(
@@ -1937,14 +1975,19 @@ class LearnerWatch:
         status_file: Path,
         *,
         frozen_s: float = FROZEN_LEARNER_S,
+        jump_s: float = CLOCK_JUMP_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.status_file = status_file
         self.frozen_s = frozen_s
+        self.jump_s = jump_s
         self.clock = clock
         self._seen = self._stamp()
         self._written = False
         self._changed_at = clock()
+        # The moment up to which time has been looked at or left out; None before the first
+        # look (a sleep before it does not matter: nothing is judged before the first write).
+        self._counted_to: float | None = None
 
     def _stamp(self) -> tuple[int, int] | None:
         try:
@@ -1954,16 +1997,28 @@ class LearnerWatch:
         return info.st_mtime_ns, info.st_size
 
     def skip_time(self, seconds: float) -> None:
-        """Leave out time in which the PC was asleep (see ``LeagueAggregator.skip_time``)."""
+        """Leave out time in which the PC was asleep (see ``LeagueAggregator.skip_time``):
+        the ``seconds`` up to now, less any of them this watch has already left out itself."""
 
-        if seconds > 0:
-            self._changed_at += seconds
+        if seconds <= 0:
+            return
+        now = self.clock()
+        start = now - seconds
+        if self._counted_to is not None:
+            start = max(start, self._counted_to)
+        if now > start:
+            self._changed_at += now - start
+        self._counted_to = now if self._counted_to is None else max(self._counted_to, now)
 
     def quiet_minutes(self) -> float | None:
         """How long the learner has been silent, once that is long enough to call it frozen;
         ``None`` while it is not (or has not written yet)."""
 
         now = self.clock()
+        if self._counted_to is not None and now - self._counted_to > self.jump_s:
+            # The PC slept since the last look (or this process was held up as long).
+            self._changed_at += now - self._counted_to
+        self._counted_to = now
         stamp = self._stamp()
         if stamp != self._seen:
             self._seen, self._changed_at = stamp, now

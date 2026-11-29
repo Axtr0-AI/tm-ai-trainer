@@ -199,7 +199,8 @@ REWARD_STANDARD = "standard"
 REWARD_SHORT = "short"
 REWARD_LABELS = {
     REWARD_STANDARD: "Standard",
-    REWARD_SHORT: "Short look-ahead (tested on Vacanza only)",
+    # It has run on Vacanza, Fall, City Hopping, Niflheim and Bathroom Plunge.
+    REWARD_SHORT: "Short look-ahead",
 }
 GPU_LEAGUE_CONFIGS = {
     REWARD_STANDARD: Path(SHARED_LEARNER_CONFIG).name,
@@ -347,6 +348,12 @@ PB_RANGE_S = (1.0, 36_000.0)
 TEST_RULE_FIELDS = ("laps_per_side", "promote_margin_ms")
 NEW_TEST_RULE = {"laps_per_side": 8, "promote_margin_ms": 10}
 OLD_TEST_RULE = {"laps_per_side": 3, "promote_margin_ms": 100}
+# What Reset to defaults leaves as it is: the map, the run on it, the map's PB and the choices
+# for a new run belong to what is being trained, not to the panel's defaults.
+RESET_KEEPS = (
+    "run_name", "track", "pb_seconds", "new_run_config", "new_run_backend", "new_run_source",
+    "new_run_fresh", "new_run_reward", "league_cars",
+)  # fmt: skip
 
 
 @dataclass
@@ -1081,7 +1088,7 @@ def read_advanced(base: PanelSettings, texts: Mapping[str, Any]) -> PanelSetting
     if values.get("new_run_method", "") not in ("", *OWN_METHODS):
         raise ValueError(
             "the learning method is QR-SAC, TQC or IQN, or the experimental CrossQ, REDQ or "
-            "PPO, or the experimental Rainbow"
+            "PPO, or the experimental Rainbow or IQN + SAC"
         )
     if "learner_noise_sizes" in values:
         sizes = values["learner_noise_sizes"]
@@ -1186,7 +1193,9 @@ def write_panel_file(data: dict[str, Any]) -> None:
     """Replace the saved panel file with ``data`` in one step (no half-written file)."""
 
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".tmp")
+    # The panel and PANEL_LINK both save this file: each writes its own temporary file, so
+    # one never moves the other's half-written one into place.
+    temporary = SETTINGS_FILE.with_name(f"{SETTINGS_FILE.name}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
     replace_file(temporary, SETTINGS_FILE)
 
@@ -1330,9 +1339,14 @@ METHOD_RAINBOW = "rainbow"
 IQN_METHODS = (METHOD_IQN, METHOD_RAINBOW)  # both learn as an IQN league
 METHOD_CROSSQ, METHOD_REDQ = "crossq", "redq"
 METHOD_PPO = "ppo"
+# IQN + SAC (experimental, GPU league from scratch only): not a learner of its own but four
+# steps, a QR-SAC league, an IQN league, IQN's driving copied into QR-SAC, and the league
+# itself from that copy (tools/handover.py; the trainer's --handover). The run it makes is a
+# QR-SAC league.
+METHOD_HANDOVER = "handover"
 ACTOR_CRITIC_METHODS = (METHOD_CROSSQ, METHOD_REDQ)
 # Kept by themselves as the setting new_run_method (the others follow the recipe).
-OWN_METHODS = (*IQN_METHODS, *ACTOR_CRITIC_METHODS, METHOD_PPO)
+OWN_METHODS = (*IQN_METHODS, *ACTOR_CRITIC_METHODS, METHOD_PPO, METHOD_HANDOVER)
 # Each experimental method's label says how it did in its 15-minute trials (2026-11-27,
 # Vacanza from scratch, one run each; TRIAL_RESULTS below has the numbers). Rainbow's says
 # only what it is: it is there for people to test for themselves. The menu lists the
@@ -1366,6 +1380,13 @@ OWN_METHOD_TRIALS = {
 # for the cars' reward and inputs and the driver's size, as CrossQ and REDQ do.
 METHOD_LABELS[METHOD_PPO] = "PPO (experimental; fast first laps, not faster in longer runs)"
 METHOD_NAMES[METHOD_PPO] = "PPO"
+METHOD_LABELS[METHOD_HANDOVER] = (
+    "IQN + SAC (experimental; IQN learns first, its driving is copied into QR-SAC)"
+)
+METHOD_NAMES[METHOD_HANDOVER] = "IQN + SAC"
+# How long IQN + SAC's first two steps learn (the tested lengths, 60 + 45 minutes each).
+HANDOVER_SAC_MINUTES = 105
+HANDOVER_IQN_MINUTES = 105
 DRIVER_METHODS = (*ACTOR_CRITIC_METHODS, METHOD_PPO)  # QR-SAC's driver and recipes
 # What a new PPO league learns with (under configs/).
 PPO_SETTINGS_CONFIG = "ppo/ppo.toml"
@@ -1469,6 +1490,18 @@ METHOD_HELP = (
     "noise scouts, practice from saved moments, forced start pedals, running average, kill "
     "blocks when training stalls, SimBa network, set samples per update or replay size, and "
     "it starts from scratch or from another PPO league. "
+    "IQN + SAC (experimental, for a new league with one GPU learner from scratch): four steps "
+    f"in a row. 1: a QR-SAC league '<run>-sac' learns the map for {HANDOVER_SAC_MINUTES} "
+    f"minutes. 2: an IQN league '<run>-iqn' learns it for {HANDOVER_IQN_MINUTES} minutes. 3: "
+    "IQN's driving is copied into a QR-SAC driver (about half an hour; the copy drives its own "
+    "laps and learns the IQN driver's choices for what it sees; only the AI's own driving is "
+    "used). 4: the league itself starts from that copy, with step 1's critics, and trains on "
+    "as a QR-SAC league with the temperature held. The stop rule applies to step 4 only. If "
+    "IQN finds no lap, step 4 starts from step 1's champion instead. Stop and Start carry on "
+    "with the step that was running. In tests (Vacanza, Niflheim, Bathroom Plunge; 100 real "
+    "laps each) the league after the copy was 0.07 to 0.21 s faster than the same QR-SAC "
+    "league given the same 60 minutes from its own champion; that is not the same total time, "
+    "since the IQN league and the copying come on top. "
     f"{TRIAL_RESULTS}"
 )
 # Shown in place of the recipe and network menus while IQN is chosen.
@@ -1496,6 +1529,15 @@ PPO_NOTE = (
     "champion are hidden too, and samples per update, replay size, a running average, detour "
     "and noise scouts, practice and kill blocks when training stalls cannot be set."
 )
+# Shown in place of the recipe and network menus while IQN + SAC is chosen.
+HANDOVER_NOTE = (
+    f"IQN + SAC is experimental: a QR-SAC league learns the map ({HANDOVER_SAC_MINUTES} min), "
+    f"then an IQN league ({HANDOVER_IQN_MINUTES} min), then IQN's driving is copied into "
+    "QR-SAC (about half an hour), then this league trains on from the copy. The recipe and "
+    "network menus do not apply, so they are hidden: the QR-SAC steps take the reward chosen "
+    "on the Settings tab on plain layers, the IQN step IQN's own settings. It starts from "
+    "scratch only."
+)
 
 
 def own_method_note(method: str) -> str:
@@ -1506,6 +1548,8 @@ def own_method_note(method: str) -> str:
         return PPO_NOTE
     if method == METHOD_RAINBOW:
         return RAINBOW_NOTE
+    if method == METHOD_HANDOVER:
+        return HANDOVER_NOTE
     if method not in ACTOR_CRITIC_METHODS:
         return IQN_NOTE
     name = METHOD_NAMES[method]
@@ -2256,6 +2300,8 @@ def check_advanced_choices(settings: PanelSettings) -> None:
         check_actor_critic_choices(settings, settings.new_run_method)
     if settings.new_run_method == METHOD_PPO:
         check_ppo_choices(settings)
+    if settings.new_run_method == METHOD_HANDOVER:
+        check_handover_choices(settings)
     if backend == BACKEND_LIVE:
         if settings.gym_sight == SIGHT_ON:
             raise ValueError(
@@ -2524,6 +2570,42 @@ def check_iqn_choices(settings: PanelSettings) -> None:
                 f"{name} league gets ({'; '.join(differences)}), so it cannot be continued; "
                 f"choose '{FRESH_SOURCE_LABEL}' to start from on the Settings tab"
             )
+
+
+def check_handover_choices(settings: PanelSettings) -> None:
+    """Refuse, in words, what IQN + SAC cannot do: it is a new GPU league from scratch, its
+    QR-SAC steps learn with the reward's own recipe (the last one with a fixed-temperature
+    version of it, which exists for the two rewards only) on plain layers, and nothing is
+    forced on its cars. Choices IQN does not take (samples per update, replay size, scouts)
+    are left out of its IQN step by tools/handover.py and kept for the QR-SAC steps."""
+
+    name = METHOD_NAMES[METHOD_HANDOVER]
+    if settings.new_run_backend != BACKEND_GPU_LEAGUE:
+        raise ValueError(
+            f"{name} learns only in a headless league with one GPU learner; choose "
+            f"'{BACKEND_LABELS[BACKEND_GPU_LEAGUE]}' on the Settings tab, or set Learning "
+            "method to QR-SAC on the Advanced tab"
+        )
+    if not settings.new_run_fresh:
+        raise ValueError(
+            f"{name} learns the map from scratch; choose '{FRESH_SOURCE_LABEL}' to start from "
+            "on the Settings tab"
+        )
+    refused = [
+        words
+        for words, used in (
+            ("a recipe of your own (the reward on the Settings tab picks it)", bool(
+                settings.new_run_recipe)),
+            (f"the {settings.gym_network} network", settings.gym_network != PLAIN_NETWORK),
+            ("forced random start pedals", settings.learner_start_tries > 0),
+        )
+        if used
+    ]  # fmt: skip
+    if refused:
+        raise ValueError(
+            f"{name} does not work with {', '.join(refused)}; set them back on the Advanced "
+            "tab, or set Learning method to QR-SAC"
+        )
 
 
 def iqn_network_differences(source: str, config: Path) -> list[str]:
@@ -2825,6 +2907,30 @@ def new_run_arguments(settings: PanelSettings, config_name: str) -> list[str]:
     return arguments
 
 
+def handover_in_progress(run_name: str) -> bool:
+    """Whether ``run_name`` is an IQN + SAC run stopped before its last step (its steps'
+    record, runs/handover/<run>/handover.json, says so)."""
+
+    try:
+        from handover import in_progress
+
+        return in_progress(run_name)
+    except Exception:  # a record that cannot be read must not break the panel
+        return False
+
+
+def handover_arguments() -> list[str]:
+    """What tells the trainer to make a new league by IQN + SAC (tools/handover.py)."""
+
+    return [
+        "--handover",
+        "--handover-sac-minutes", str(HANDOVER_SAC_MINUTES),
+        "--handover-iqn-minutes", str(HANDOVER_IQN_MINUTES),
+        "--handover-iqn-config", str(CONFIGS_DIR / IQN_SETTINGS_CONFIG),
+        "--handover-iqn-cars", str(CONFIGS_DIR / IQN_CARS_CONFIG),
+    ]  # fmt: skip
+
+
 def new_run_options(settings: PanelSettings, config_name: str) -> list[str]:
     """What new_run_arguments hands the trainer, worked out without writing anything."""
 
@@ -2916,6 +3022,10 @@ def new_run_options(settings: PanelSettings, config_name: str) -> list[str]:
         if ppo:
             # PPO keeps its randomness by its own entropy bonus (algorithms/ppo.py).
             arguments = [word for word in arguments if word != "--no-learner-explore"]
+        if method == METHOD_HANDOVER:
+            # IQN + SAC: the trainer builds its steps from these (tools/handover.py); a new
+            # league from scratch only (check_handover_choices).
+            return [*arguments, "--fresh", *handover_arguments()]
         if settings.new_run_fresh:
             return [*arguments, "--fresh"]
         source = settings.new_run_source
@@ -2998,6 +3108,13 @@ def advanced_changes(settings: PanelSettings) -> list[str]:
                 0,
                 f"learning method {METHOD_LABELS[METHOD_PPO]}, with its settings "
                 f"{PPO_SETTINGS_CONFIG}",
+            )
+        elif method == METHOD_HANDOVER:
+            said.insert(
+                0,
+                f"learning method {METHOD_LABELS[METHOD_HANDOVER]}: QR-SAC "
+                f"{HANDOVER_SAC_MINUTES} min, IQN {HANDOVER_IQN_MINUTES} min (settings "
+                f"{IQN_SETTINGS_CONFIG}), the copy, then this league",
             )
     if gpu and settings.new_run_method == METHOD_PPO:
         # The replay and speed switches and the extra randomness do not apply to PPO.
@@ -5665,7 +5782,8 @@ class ControlPanel:
         # copy of the trainer (another folder) on this PC: never the panel's own to stop.
         self.external: list[tuple[int, str, str]] = []
         self.others: list[TrainerProcess] = []
-        self._others_said: set[int] = set()  # the other copies' sessions told about
+        self._others_said: set[tuple[str, str, str]] = set()  # the other sessions told about
+        self._tick_error = ""  # the last error the refresh wrote to the error log
         # (map, PB) of a run on screen that was started outside the panel. The settings
         # keep the map and run chosen here; only what is shown follows the other run.
         self._outside: tuple[str, float] | None = None
@@ -7443,20 +7561,23 @@ class ControlPanel:
         self.settings_message.configure(text=" ".join(notes), fg=GOOD)
 
     def reset_settings(self) -> None:
-        defaults = PanelSettings(run_name=self.settings.run_name)
-        text = "Defaults loaded into the form; press Save settings to keep them."
+        """Load the defaults into the form, except the map, its run and PB and the choices
+        for a new run (RESET_KEEPS), and, once runs exist here, the champion test rule they
+        are tested by. Nothing is saved until Save settings."""
+
+        current = self.settings
+        defaults = PanelSettings(**{name: getattr(current, name) for name in RESET_KEEPS})
+        kept = "map, run, PB and new-run choices"
         if runs_made_here():
             # The runs here are tested by the saved rule, and a league's champion timed under
             # another rule is replaced at its next test whatever its time (TEST_RULE_FIELDS).
             for name in TEST_RULE_FIELDS:
-                setattr(defaults, name, getattr(self.settings, name))
-            text = (
-                "Defaults loaded into the form, except the test laps per driver and the "
-                "winning margin, which this PC's runs are tested by; press Save settings to "
-                "keep them."
-            )
+                setattr(defaults, name, getattr(current, name))
+            kept = "map, run, PB, new-run choices and test rule"
         self._load_settings_form(defaults)
-        self.settings_message.configure(text=text, fg=INK_2)
+        self.settings_message.configure(
+            text=f"Defaults loaded ({kept} kept); press Save settings to keep them.", fg=INK_2
+        )
 
     # ================================================================ advanced page
 
@@ -7652,8 +7773,9 @@ class ControlPanel:
     def _build_recipe_fold(self, folds: tk.Frame, index: int) -> None:
         fold = FoldingCard(
             folds, "Learning method and recipe",
-            "QR-SAC, TQC, or IQN, Rainbow, CrossQ, REDQ or PPO (experimental), the kind of "
-            "network, and the recipe: the numbers it learns with. You can make your own recipe.",
+            "QR-SAC, TQC, or IQN, Rainbow, CrossQ, REDQ, PPO or IQN + SAC (experimental), the "
+            "kind of network, and the recipe: the numbers it learns with. You can make your own "
+            "recipe.",
             self._advanced_wrap,
         )  # fmt: skip
         fold.frame.grid(row=index, column=0, sticky="ew", pady=(0, 10))
@@ -7719,7 +7841,7 @@ class ControlPanel:
         self._recipe_maker_shown = shown
         words = "Hide the recipe maker" if shown else "Make your own recipe"
         show_arrow(self.recipe_opener, shown, words, BLUE)
-        if shown and self._chosen_method() not in IQN_METHODS:
+        if shown and self._chosen_method() not in (*IQN_METHODS, METHOD_HANDOVER):
             self.recipe_maker.grid()
         else:
             self.recipe_maker.grid_remove()
@@ -7750,7 +7872,8 @@ class ControlPanel:
         if not hasattr(self, "recipe_maker"):
             return  # still being built
         method = self._chosen_method()
-        iqn = method in IQN_METHODS
+        # IQN + SAC's recipe follows the reward too: the recipe menus are hidden as for IQN.
+        iqn = method in (*IQN_METHODS, METHOD_HANDOVER)
         ppo = method == METHOD_PPO
         plain_only = method in OWN_METHODS
         for widget in (self._recipe_row, self.recipe_opener):
@@ -7931,7 +8054,7 @@ class ControlPanel:
         chosen = self.advanced_form["new_run_recipe"]
         current = str(chosen.get())
         auto = current in ("", RECIPE_AUTO_LABEL)
-        if method in IQN_METHODS:
+        if method in (*IQN_METHODS, METHOD_HANDOVER):
             if not auto:
                 chosen.set(RECIPE_AUTO_LABEL)
             self.advanced_form["gym_network"].set(NETWORK_LABELS[PLAIN_NETWORK])
@@ -8486,16 +8609,21 @@ class ControlPanel:
 
     def _take_processes(self, processes: Sequence[TrainerProcess]) -> None:
         """Keep what a look at the PC's processes found: this folder's sessions as the
-        panel's (``external``), another copy's apart (``others``), each told about once."""
+        panel's (``external``), another copy's apart (``others``), each told about once.
+        One session can show as two processes (the venv's python.exe starts the real one),
+        so a session is told about by what it is, not by its process number."""
 
         self.external = [(each.pid, each.kind, each.run) for each in processes if each.own]
         self.others = [each for each in processes if not each.own]
+        seen = {(other.kind, other.run, str(other.script)) for other in self.others}
         for other in self.others:
-            if other.pid not in self._others_said:
-                self._others_said.add(other.pid)
+            key = (other.kind, other.run, str(other.script))
+            if key not in self._others_said:
+                self._others_said.add(key)
                 self._append_log(
                     f"Busy: {other_copy_words(other)}. Start waits until it has ended."
                 )
+        self._others_said &= seen  # one that ended is told about again if it comes back
 
     def _running(self) -> tuple[bool, str | None, str | None]:
         """(something of this folder's trainer is driving, "train" or "play", its run).
@@ -8549,8 +8677,17 @@ class ControlPanel:
             return
         name, origin = run_config(self.run_name, settings.new_run_config)
         if origin == "new":
+            made_by = settings
+            if settings.new_run_method != METHOD_HANDOVER and handover_in_progress(self.run_name):
+                # An IQN + SAC run that was stopped before its last step carries on as one,
+                # whatever method is chosen now.
+                made_by = dataclasses.replace(
+                    settings, new_run_method=METHOD_HANDOVER, new_run_fresh=True,
+                    new_run_source="", new_run_recipe="",
+                )  # fmt: skip
+                self._append_log(f"'{self.run_name}' is an IQN + SAC run: carrying on its steps.")
             try:
-                arguments += new_run_arguments(settings, name)
+                arguments += new_run_arguments(made_by, name)
             except ValueError as exc:
                 self._append_log(f"Not started: {exc}.", error=True)
                 return
@@ -8926,6 +9063,27 @@ class ControlPanel:
     # ================================================================ refresh loop
 
     def _tick(self) -> None:
+        """The refresh, every 250 ms. Its next turn is booked whatever happens in this one:
+        an error here is written to the error log (once while it repeats) and the panel goes
+        on, where one error used to freeze the display, the hotkeys and closing for good."""
+
+        alive = True
+        try:
+            alive = self._tick_once()
+            self._tick_error = ""
+        except Exception:
+            text = traceback.format_exc()
+            if text != self._tick_error:
+                self._tick_error = text
+                write_error_log(text)
+        finally:
+            if alive:
+                with contextlib.suppress(tk.TclError):  # the window is already gone
+                    self.root.after(250, self._tick)
+
+    def _tick_once(self) -> bool:
+        """One turn of the refresh; False when the window has been closed in it."""
+
         try:
             while True:
                 kind, payload = self.events.get_nowait()
@@ -8995,7 +9153,7 @@ class ControlPanel:
             self.stop_requested_at = None
             if self.closing:
                 self._shutdown()
-                return
+                return False
         if now >= self._next_external_scan and (
             self.child is None or self.child.poll() is not None
         ):
@@ -9019,7 +9177,7 @@ class ControlPanel:
             self._next_map_poll = now + 2.0
             self._follow_game_map()
             self._sync_kill_blocks()
-        self.root.after(250, self._tick)
+        return True
 
     def _draw_charts_when_due(self, now: float) -> None:
         """Redraw the charts when there is new data, they can be seen, and it is their turn.
@@ -9431,6 +9589,17 @@ def place_window(root: tk.Tk) -> None:
     )
 
 
+def write_error_log(text: str) -> None:
+    """Add an error's report to the panel's error log (ERROR_LOG); never raises."""
+
+    try:
+        ERROR_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with ERROR_LOG.open("a", encoding="utf-8") as handle:
+            handle.write(f"--- {datetime.now().isoformat()}\n{text}\n")
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -9443,13 +9612,7 @@ def main(argv: list[str] | None = None) -> int:
     root = tk.Tk()
 
     def report(*exc_info: Any) -> None:
-        text = "".join(traceback.format_exception(*exc_info))
-        try:
-            ERROR_LOG.parent.mkdir(parents=True, exist_ok=True)
-            with ERROR_LOG.open("a", encoding="utf-8") as handle:
-                handle.write(f"--- {datetime.now().isoformat()}\n{text}\n")
-        except OSError:
-            pass
+        write_error_log("".join(traceback.format_exception(*exc_info)))
 
     root.report_callback_exception = report  # type: ignore[assignment]
     place_window(root)

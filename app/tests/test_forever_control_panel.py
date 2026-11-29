@@ -30,7 +30,12 @@ panel = _load("forever_control_panel")
 trainer_tool = _load("train_forever")
 
 
-def test_settings_load_valid_values_and_reject_bad_ones() -> None:
+def test_settings_load_valid_values_and_reject_bad_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A folder with no runs yet: with runs, settings saved without a test rule take the rule
+    # those runs were made with (PanelSettings.from_json).
+    monkeypatch.setattr(panel, "RUNS_ROOT", tmp_path)
     settings = panel.PanelSettings.from_json(
         {
             "stop_mode": "laps",

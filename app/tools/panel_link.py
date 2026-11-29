@@ -778,7 +778,9 @@ class PanelSource:
         ]
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The helper's command line (``--dry-run --minutes N`` among it)."""
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--site", help="the website's address, https://...; remembered after the first time"
@@ -794,7 +796,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--minutes", type=float, help="stop after this many minutes (default: run until closed)"
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     os.chdir(PROJECT_ROOT)
     try:  # never compete with training for the processor
         import psutil

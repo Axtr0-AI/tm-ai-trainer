@@ -334,14 +334,14 @@ def test_reset_to_defaults_keeps_the_rule_the_runs_here_are_tested_by(
     panel.ControlPanel.reset_settings(view)
     form, message = shown[-2:]
     assert (form.laps_per_side, form.promote_margin_ms, form.stop_laps) == (8, 10, 100)
-    assert message["text"].startswith("Defaults loaded into the form;")
+    assert message["text"].startswith("Defaults loaded (map, run, PB and new-run choices kept)")
     # Runs here: every other default, but the rule they are tested by stays.
     write_run_config(settings_file.parent / "old", f"configs/{V2}")
     panel.ControlPanel.reset_settings(view)
     form, message = shown[-2:]
     assert (form.laps_per_side, form.promote_margin_ms, form.stop_laps) == (3, 100, 100)
     assert form.run_name == "old"
-    assert "except the test laps per driver and the winning margin" in message["text"]
+    assert "new-run choices and test rule kept" in message["text"]
 
 
 # --------------------------------------------------------------------------------------
