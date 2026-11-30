@@ -215,6 +215,32 @@ def top_two_gap(q: Any) -> NDArray[np.float64]:
     return ordered[:, -1] - ordered[:, -2]
 
 
+def soft_modes(q: Any, targets: Targets, scale: float) -> NDArray[np.float32]:
+    """The teacher's pedal choice as shares of the four modes instead of one mode (idea 8
+    of the owner's Codex chat, 2026-11-29): every action gets softmax((Q - max Q) / tau),
+    tau being ``scale`` times the median gap between the two best values over these states,
+    and the shares are added up by pedal mode. Where two pedal choices are worth nearly the
+    same the student learns that they are, and a clear choice stays clear. Steering keeps
+    its one goal (a soft steering goal would pull a full-lock copy inward)."""
+
+    values = np.asarray(q, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != len(targets.mode):
+        raise DistillError("the values do not match the teacher's actions")
+    if not (math.isfinite(scale) and scale > 0.0):
+        raise DistillError("the soft pedals' scale must be above 0")
+    gaps = top_two_gap(values)
+    usable = gaps[np.isfinite(gaps) & (gaps > 0.0)]
+    tau = scale * (float(np.median(usable)) if usable.size else 1.0)
+    weights = np.exp((values - values.max(axis=1, keepdims=True)) / max(tau, 1e-12))
+    weights /= weights.sum(axis=1, keepdims=True)
+    shares = np.zeros((len(values), len(MODE_NAMES)), dtype=np.float32)
+    for mode in range(len(MODE_NAMES)):
+        chosen = targets.mode == mode
+        if chosen.any():
+            shares[:, mode] = weights[:, chosen].sum(axis=1)
+    return shares
+
+
 def label_mismatch(
     actions: ActionSet, q: Any, labels: Any, requested: Any, *, tie_gap: float = TIE_GAP
 ) -> dict[str, Any]:
@@ -261,7 +287,8 @@ def copy_loss(
     the goal; plus the pre-tanh hold (``hold_weight`` x: on a full-lock label whose
     steering is past ``HOLD_BAND`` on its side, the squared error of the mean against
     +-atanh(clamp); on every other label a penalty on any mean beyond that edge); plus the
-    cross-entropy of the four physical pedal logits against the teacher's pedal mode.
+    cross-entropy of the four physical pedal logits against the teacher's pedal mode (or,
+    with ``mode_goal`` shares of the four modes, against those: ``soft_modes``).
 
     Why the hold: past the goal the tanh-space error has almost no gradient, so without it
     the mean runs on deep inside a full-lock region (see ``STEER_CLAMP``). The steering
@@ -331,7 +358,11 @@ def fit_student(
         raise DistillError("steps and batch size must be at least 1")
     states = torch.from_numpy(np.ascontiguousarray(observations, dtype=np.float32))
     steer = torch.from_numpy(np.ascontiguousarray(steer_goal, dtype=np.float32))
-    modes = torch.from_numpy(np.ascontiguousarray(mode_goal, dtype=np.int64))
+    # One mode per state, or each state's shares of the four modes (soft_modes).
+    soft = np.ndim(mode_goal) == 2
+    modes = torch.from_numpy(
+        np.ascontiguousarray(mode_goal, dtype=np.float32 if soft else np.int64)
+    )
     rng = np.random.default_rng(seed)
     optimizer = torch.optim.Adam(actor.parameters(), lr=learning_rate)
     actor.train()

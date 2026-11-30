@@ -343,3 +343,68 @@ def test_what_iqn_plus_sac_cannot_do_is_refused_in_words(panel: Any) -> None:
     ):
         with pytest.raises(ValueError, match=words):
             panel.check_advanced_choices(dataclasses.replace(good, **changed))
+
+
+def test_the_dashboard_follows_the_running_step_and_stop_acts_on_the_whole_run(
+    panel: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import handover as plain  # the module the panel imports
+
+    monkeypatch.setattr(plain, "HANDOVER_ROOT", tmp_path / "handover")
+    monkeypatch.setattr(panel, "RUNS_ROOT", tmp_path)
+    shown: list[str] = []
+    said: list[str] = []
+    view = types.SimpleNamespace(
+        child_run="wk1", _outside=None, run_name="wk1",
+        _switch_run=lambda run: (shown.append(run), setattr(view, "run_name", run)),
+        _refresh_tiles=lambda: None, _append_log=lambda text, **_how: said.append(text),
+    )  # fmt: skip
+    # No record yet (or not an IQN + SAC run): the run itself.
+    assert panel.handover_step_to_show("wk1") is None
+    panel.ControlPanel._follow_handover_step(view)
+    assert shown == []
+    # Step 1 under way, its league made: shown.
+    state = {"run": "wk1", "steps": {"sac": {"minutes": 2.0, "done": False}}}
+    plain.write_state("wk1", state)
+    (tmp_path / "wk1-sac").mkdir()
+    panel.ControlPanel._follow_handover_step(view)
+    assert shown == ["wk1-sac"] and "Stop stops run 'wk1' as a whole" in said[-1]
+    # Steps 2 and 3: the IQN league.
+    state["steps"]["sac"]["done"] = True
+    plain.write_state("wk1", state)
+    (tmp_path / "wk1-iqn").mkdir()
+    panel.ControlPanel._follow_handover_step(view)
+    state["steps"]["iqn"] = {"minutes": 30.0, "done": True}
+    plain.write_state("wk1", state)
+    panel.ControlPanel._follow_handover_step(view)  # the copy: still the IQN league
+    assert shown == ["wk1-sac", "wk1-iqn"]
+    # The last step: the run itself again.
+    state["steps"]["copy"] = {"minutes": 9.0, "done": True}
+    state["steps"]["final"] = {"minutes": 0.0, "done": False, "started": True}
+    plain.write_state("wk1", state)
+    panel.ControlPanel._follow_handover_step(view)
+    assert shown[-1] == "wk1" and "last step" in said[-1]
+    # Stop and the running state name the run the child was started for.
+    busy = types.SimpleNamespace(
+        child=types.SimpleNamespace(poll=lambda: None), child_kind="train",
+        child_run="wk1", run_name="wk1-iqn", external=[],
+    )  # fmt: skip
+    assert panel.ControlPanel._running(busy) == (True, "train", "wk1")
+    # IQN + SAC's own lines are not errors in the log.
+    assert "IQN + SAC, step 2 of 4".startswith(panel.HANDOVER_LINE_MARKS)
+    assert "[step 3 copy] round 1".startswith(panel.HANDOVER_LINE_MARKS)
+
+
+def test_a_league_steps_output_is_kept_in_a_file_not_passed_on(tmp_path: Path) -> None:
+    said: list[str] = []
+    kept = tmp_path / "out" / "wk1-sac.out"
+    script = "print('one', flush=True); print('two', flush=True)"
+    code, _minutes, _stopped = handover.run_step(
+        [sys.executable, "-c", script], mark="[step]", stop_file=None,
+        pass_stop=lambda: None, say=said.append, keep_in=kept,
+    )  # fmt: skip
+    assert code == 0 and said == []
+    assert kept.read_text(encoding="utf-8").splitlines() == ["one", "two"]

@@ -314,6 +314,36 @@ def recent_pb_replays(
     return found
 
 
+def pb_times(folder: Path | None = None) -> dict[str, float]:
+    """The player's personal best on each map, in seconds, by the map's id: the time in the
+    header of the newest of the game's PB replays of that map. Only the headers are read
+    (fast); a replay whose header gives no time is left out. Empty where the game's replays
+    are not found."""
+
+    folder = autosaves_folder() if folder is None else folder
+    if folder is None:
+        return {}
+    newest: dict[str, tuple[float, float]] = {}
+    try:
+        paths = [
+            path for path in folder.iterdir()
+            if PB_MARK in path.name and path.name.lower().endswith(REPLAY_SUFFIX)
+        ]  # fmt: skip
+    except OSError:
+        return {}
+    for path in paths:
+        header = read_header(path)
+        if header is None or not header.time_ms or not header.map_uid:
+            continue
+        try:
+            saved = path.stat().st_mtime
+        except OSError:
+            continue
+        if header.map_uid not in newest or saved > newest[header.map_uid][0]:
+            newest[header.map_uid] = (saved, header.time_ms / 1000)
+    return {uid: seconds for uid, (_saved, seconds) in newest.items()}
+
+
 def find_pb_replay(
     map_uid: str, folder: Path | None = None
 ) -> tuple[Path, ReplayHeader] | None:

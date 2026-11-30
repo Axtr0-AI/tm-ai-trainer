@@ -406,10 +406,13 @@ def run_step(
     pass_stop: Callable[[], None],
     say: Say = say_to_stderr,
     popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+    keep_in: Path | None = None,
 ) -> tuple[int, float, bool]:
     """Run one step; pass its output on, marked; pass a stop on (none when ``stop_file`` is
-    None: the step reads the run's stop file itself, or is too short to stop). (exit code,
-    minutes it ran, whether a stop was passed on)."""
+    None: the step reads the run's stop file itself, or is too short to stop). A league
+    step's output is not passed on but kept in the file ``keep_in``: the panel shows that
+    league itself while it runs (its console log), and its lines would come twice.
+    (exit code, minutes it ran, whether a stop was passed on)."""
 
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     began = time.monotonic()
@@ -425,10 +428,23 @@ def run_step(
 
     def relay() -> None:
         assert child.stdout is not None
-        for raw in iter(child.stdout.readline, b""):
-            text = raw.decode("utf-8", errors="replace").rstrip()
-            if text:
-                say(f"{mark} {text}" if mark else text)
+        kept = None
+        if keep_in is not None:
+            keep_in.parent.mkdir(parents=True, exist_ok=True)
+            kept = keep_in.open("a", encoding="utf-8")
+        try:
+            for raw in iter(child.stdout.readline, b""):
+                text = raw.decode("utf-8", errors="replace").rstrip()
+                if not text:
+                    continue
+                if kept is not None:
+                    kept.write(text + "\n")
+                    kept.flush()
+                else:
+                    say(f"{mark} {text}" if mark else text)
+        finally:
+            if kept is not None:
+                kept.close()
 
     reader = threading.Thread(target=relay, daemon=True)
     reader.start()
@@ -504,7 +520,7 @@ class Handover:
         code, ran, stopped = self.runner(
             train_command(run, build(self.plan, left, new=new)),
             mark=STEP_MARKS[step], stop_file=self.stop_file, pass_stop=write_league_stop(run),
-            say=self.say,
+            say=self.say, keep_in=HANDOVER_ROOT / self.plan.run / f"{run}.out",
         )  # fmt: skip
         record["minutes"] = float(record["minutes"]) + ran
         if code == EXIT_COMPLETED and not stopped:
@@ -638,6 +654,7 @@ class Handover:
         code, _ran, _stopped = self.runner(
             train_command(plan.run, options), mark="", stop_file=None,
             pass_stop=lambda: None, say=self.say,
+            keep_in=HANDOVER_ROOT / plan.run / f"{plan.run}.out",
         )  # fmt: skip
         return code
 

@@ -1,5 +1,11 @@
 # What's new
 
+## 0.6.2 (2026-11-29)
+- The Maps page shows your real PB on each map, read from the game's PB replays (a map with none shows the time of the lap its reward line was made from, and says so), and it no longer flashes: it redraws only when something changed.
+- The Maps page also finds the AI's fastest laps from lap searches and from fine-tunes of test copies, and the fastest single lap counts a fine-tuned driver's lap.
+- While IQN + SAC runs its first steps, the dashboard shows the league of the step that is running, and Stop stops the whole run; its progress lines are no longer shown as errors.
+- IQN + SAC's copy step can learn the IQN driver's pedal choice as shares instead of one choice (experimental, distill_driver.py --soft-pedals).
+
 ## 0.6.1 (2026-11-29)
 - IQN + SAC reaches its last step about 1.5 hours sooner: its first QR-SAC league now learns for 10 minutes instead of 105 (it only trains the critics the last step starts from, and in a test on Vacanza critics from 8 minutes did as well as those from 105).
 - If neither the QR-SAC nor the IQN step finds a lap, IQN + SAC now starts a plain QR-SAC league from scratch instead of failing.

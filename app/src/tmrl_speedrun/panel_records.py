@@ -12,7 +12,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -223,6 +223,10 @@ def read_tuned_s(
     state = _read_json(folder / pointer / "status.json")
     if state.get("state") != "done":
         return None
+    if state.get("start_kind", "nudged") != "nudged":
+        # Timed on the league's delayed test starts (a fine-tune of a code copy's test): those
+        # flatter a lap and are not what the page compares, real laps from the start.
+        return None
     return _lap_seconds(state.get("current_ms"), below_ms)
 
 
@@ -307,10 +311,9 @@ def scan_runs(project_root: Path) -> list[RunRecord]:
             record = read_run_record(folder, tree)
             if record is None:
                 continue
-            if not tree:
-                tuned = read_tuned_s(project_root, record.run, record.nonfinish_ms)
-                if tuned is not None:
-                    record = RunRecord(**{**_fields(record), "tuned_s": tuned})
+            tuned = read_tuned_s(root, record.run, record.nonfinish_ms)
+            if tuned is not None:
+                record = RunRecord(**{**_fields(record), "tuned_s": tuned})
             records.append(record)
     return records
 
@@ -336,6 +339,12 @@ TUNED_LAP_LABEL = "fine-tuned champion"
 FURTHEST_RUN_RECORD = "furthest-run.json"
 FURTHEST_RUN_INPUTS = "furthest-run-inputs.txt"
 FURTHEST_RUN_LABEL = "furthest run (did not finish)"
+# A lap from the standard start that a fine-tuned driver drove outside the automatic
+# fine-tune's folders (tools/polish_driver.py lap --out <folder>): lap.json names its inputs,
+# and, since 2026-11-29, its run; older ones name only the driver's file.
+SEARCH_LAP_RECORD = "lap.json"
+SEARCH_LAP_LABEL = "fine-tuned driver"
+_RUN_IN_DRIVER = re.compile(r"[\\/](?:forever|auto)[\\/]([A-Za-z0-9._-]+)[\\/]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,10 +425,51 @@ def run_folder(project_root: Path, record: RunRecord) -> Path:
     return tree / "runs" / "forever" / record.run
 
 
-def lap_files(project_root: Path, record: RunRecord) -> list[LapFile]:
+def search_laps(tree_root: Path) -> dict[str, list[LapFile]]:
+    """The laps fine-tuned drivers drove from the standard start outside the automatic
+    fine-tune's folders (``runs/polish/**/lap.json`` of a project or a code copy), by run: the
+    run the record names, or for an older record the run its driver's file is in."""
+
+    polish = tree_root / "runs" / "polish"
+    found: dict[str, list[LapFile]] = {}
+    try:
+        records = [
+            path
+            for path in polish.rglob(SEARCH_LAP_RECORD)
+            if path.relative_to(polish).parts[0] != POLISH_FOLDER.name
+        ]
+    except OSError:
+        return found
+    for path in records:
+        data = _read_json(path)
+        run = data.get("run")
+        if not isinstance(run, str) or not run:
+            match = _RUN_IN_DRIVER.search(str(data.get("driver", "")))
+            run = match.group(1) if match else ""
+        inputs = data.get("inputs")
+        seconds = _lap_seconds(data.get("finish_ms"))
+        if not run or not isinstance(inputs, str) or seconds is None:
+            continue
+        lap = path.parent / Path(inputs).name
+        if not lap.is_file():
+            continue
+        copies = data.get("copies")
+        label = SEARCH_LAP_LABEL + (
+            f", best of {copies} copies" if isinstance(copies, int) and copies > 1 else ""
+        )
+        found.setdefault(run, []).append(LapFile(lap, seconds, run, label))
+    return found
+
+
+def lap_files(
+    project_root: Path,
+    record: RunRecord,
+    searched: dict[str, dict[str, list[LapFile]]] | None = None,
+) -> list[LapFile]:
     """The laps of a run that have their inputs kept: its fastest training lap, its
-    champion's own lap from the start (``champion_lap``), and the laps its fine-tuned
-    champions drove from the start."""
+    champion's own lap from the start (``champion_lap``), the laps its fine-tuned champions
+    drove from the start, and (``searched``: ``search_laps`` of each code tree, by tree name)
+    the laps fine-tuned drivers of it drove in lap searches."""
 
     found: list[LapFile] = []
     root = run_folder(project_root, record)
@@ -429,12 +479,14 @@ def lap_files(project_root: Path, record: RunRecord) -> list[LapFile]:
     champion = champion_lap(root, record)
     if champion is not None:
         found.append(champion)
-    if not record.tree:
-        with contextlib.suppress(OSError):
-            for lap in (project_root / POLISH_FOLDER / record.run).glob("*/lap/lap-*s.txt"):
-                match = _TUNED_LAP.match(lap.name)
-                if match is not None:
-                    found.append(LapFile(lap, float(match.group(1)), record.run, TUNED_LAP_LABEL))
+    tree_root = project_root if not record.tree else project_root / "runs" / record.tree
+    with contextlib.suppress(OSError):
+        for lap in (tree_root / POLISH_FOLDER / record.run).glob("*/lap/lap-*s.txt"):
+            match = _TUNED_LAP.match(lap.name)
+            if match is not None:
+                found.append(LapFile(lap, float(match.group(1)), record.run, TUNED_LAP_LABEL))
+    if searched:
+        found += searched.get(record.tree, {}).get(record.run, [])
     return found
 
 
@@ -477,17 +529,21 @@ class MapRecord:
     champion_lap: LapFile | None = None
     # Where no run has a finished lap kept: the furthest run that did not finish.
     furthest_run: LapFile | None = None
+    # Where ``pb_s`` comes from: "replay", the player's PB replay in the game's folder;
+    # "line", the lap the map's reward line was made from (not necessarily a PB); "" none.
+    pb_source: str = ""
 
 
 def fastest_single_lap_s(record: MapRecord) -> float | None:
     """The fastest single lap the AI drove on a map: its fastest training lap, or a
-    champion's own lap from the start where that was faster."""
+    champion's own lap from the start or a fine-tuned driver's lap where that was faster."""
 
     times = [
         seconds
         for seconds in (
             None if record.best_lap is None else record.best_lap.best_lap_s,
             None if record.champion_lap is None else record.champion_lap.seconds,
+            None if record.fastest_inputs is None else record.fastest_inputs.seconds,
         )
         if seconds is not None
     ]
@@ -500,7 +556,10 @@ def _fastest(runs: Sequence[RunRecord], field: str) -> RunRecord | None:
 
 
 def map_records(
-    tracks: Sequence[Track], runs: Sequence[RunRecord], project_root: Path | None = None
+    tracks: Sequence[Track],
+    runs: Sequence[RunRecord],
+    project_root: Path | None = None,
+    pbs: Mapping[str, float] | None = None,
 ) -> list[MapRecord]:
     """One record per map that has a track, by name. Several tracks can share a map (another
     reward line for it, a copy with a kill block): their runs count for the one map.
@@ -512,7 +571,9 @@ def map_records(
     neither (the live game) belongs to the map of its track. With ``project_root`` each
     record also names the fastest lap on the map whose inputs are kept (``fastest_inputs``:
     a training lap, a champion's own lap from the start, or a fine-tuned champion's), and
-    the fastest champion's own lap from the start (``champion_lap``).
+    the fastest champion's own lap from the start (``champion_lap``). ``pbs`` are the
+    player's personal bests by map id (``replay_file.pb_times``): a map's PB is that where
+    there is one, else the time of the lap its reward line was made from.
     """
 
     by_map: dict[str, list[Track]] = {}
@@ -528,6 +589,11 @@ def map_records(
         uids = uids_by_file.get(run.map_file, set())
         return next(iter(uids)) if len(uids) == 1 else None
 
+    searched = (
+        {tree: search_laps(root) for tree, root in code_trees(project_root)}
+        if project_root is not None
+        else None
+    )
     records = []
     for uid, group in by_map.items():
         group.sort(key=lambda track: (len(track.id), track.id))
@@ -541,7 +607,11 @@ def map_records(
                 else (not run.tree and run.track_id in ids)
             )
         ]
-        laps = [lap for run in own for lap in lap_files(project_root, run)] if project_root else []
+        laps = (
+            [lap for run in own for lap in lap_files(project_root, run, searched)]
+            if project_root
+            else []
+        )
         champion_laps = [lap for lap in laps if lap.source == CHAMPION_LAP_LABEL]
         # Only where nothing finished: then the furthest any run got (checkpoints, then share).
         furthest: list[tuple[tuple[int, float], LapFile]] = []
@@ -552,11 +622,16 @@ def map_records(
                 if lap is not None:
                     reach = (int(kept.get("checkpoints") or 0), float(kept.get("share") or 0.0))
                     furthest.append((reach, lap))
+        line_pb = next((t.pb_seconds for t in group if t.pb_seconds is not None), None)
+        replay_pb = (pbs or {}).get(uid)
+        pb_s = replay_pb if replay_pb is not None else line_pb
+        pb_source = "replay" if replay_pb is not None else "line" if line_pb is not None else ""
         records.append(
             MapRecord(
                 name=group[0].name,
                 track_ids=ids,
-                pb_s=next((t.pb_seconds for t in group if t.pb_seconds is not None), None),
+                pb_s=pb_s,
+                pb_source=pb_source,
                 champion=_fastest(own, "champion_s"),
                 best_lap=_fastest(own, "best_lap_s"),
                 tuned=_fastest(own, "tuned_s"),

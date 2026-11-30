@@ -4,9 +4,12 @@ and work out, without a window."""
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
+
+import pytest
 
 from tmrl_speedrun.forever_monitor import RunMonitor
 from tmrl_speedrun.forever_training import EVENTS_FILE, RUN_FILE, STATUS_FILE
@@ -347,7 +350,9 @@ def test_a_champions_own_lap_from_the_start_is_shown_when_it_is_the_fastest(
     assert (record.fastest_inputs.seconds, record.fastest_inputs.source) == (
         18.25, "fine-tuned champion"
     )  # fmt: skip
-    assert fastest_single_lap_s(record) == 18.4
+    # A fine-tuned driver's lap counts as a single lap too (18.25 s against the 18.4 s
+    # training lap).
+    assert fastest_single_lap_s(record) == 18.25
     # A league's lap names the board's sequence: shown while that champion stands.
     league = _run(tmp_path, "city-lg", champion_ms=18_100.0)
     (league / LEAGUE_BEST_RECORD).write_text(json.dumps({"sequence": 7}), encoding="utf-8")
@@ -584,3 +589,94 @@ def test_a_note_is_cut_at_a_sentence() -> None:
     question = "Is it really so, after all of that?"
     assert short_note(f"2026-11-24 18:30. {question} " + "x" * 300, 60) == question
     assert short_note("word " * 100, 40).endswith(" ...")
+
+
+def test_lap_searches_and_code_copies_fine_tunes_are_on_the_maps_page(tmp_path: Path) -> None:
+    from tmrl_speedrun.panel_records import fastest_single_lap_s, search_laps
+
+    def lap_search(folder: Path, seconds: float, **record: object) -> None:
+        folder.mkdir(parents=True)
+        name = f"lap-{seconds:.3f}s.txt"
+        (folder / name).write_text(f"{seconds}\n", encoding="utf-8")
+        data = {"finish_ms": round(seconds * 1000), "inputs": name, **record}
+        (folder / "lap.json").write_text(json.dumps(data), encoding="utf-8")
+
+    _run(tmp_path, "vac-1", champion_ms=15_620.0, best_ms=15_605)
+    polish = tmp_path / "runs" / "polish"
+    # A lap search that names its run (since 2026-11-29), best of 2,000 copies.
+    lap_search(polish / "big-lap", 15.490, run="vac-1", copies=2000, driver="x/best-actor.pt")
+    # An older one that names only its driver's file, in the run's folder.
+    lap_search(polish / "old" / "lap-best", 15.50, driver="runs/forever/vac-1/league-best.pt")
+    # One whose run is not known: left out.
+    lap_search(polish / "lost", 15.0, driver="runs/polish/lost/best-actor.pt")
+    # The automatic fine-tune's own folder is read as before, not as a lap search.
+    lap_search(polish / "auto" / "vac-1" / "x", 15.40, run="vac-1")
+    found = search_laps(tmp_path)
+    assert sorted(lap.seconds for lap in found["vac-1"]) == [15.49, 15.5]
+    assert "lost" not in str(found)
+    # A code copy's test league with a finished automatic fine-tune and its lap.
+    copy = tmp_path / "runs" / "dev-y"
+    _run(copy, "q-nif-b", champion_ms=16_664.0, best_ms=16_647, map_file="nif.Map.Gbx")
+    auto = copy / "runs" / "polish" / "auto" / "q-nif-b"
+    (auto / "champion-30" / "lap").mkdir(parents=True)
+    (auto / "champion-30" / "lap" / "lap-16.605s.txt").write_text("nif\n", encoding="utf-8")
+    (auto / "latest.json").write_text(json.dumps({"folder": "champion-30"}), encoding="utf-8")
+    (auto / "champion-30" / "status.json").write_text(
+        json.dumps({"state": "done", "current_ms": 16_615.0}), encoding="utf-8"
+    )
+    tracks = [_track("vac", "Vacanza", "abc.Map.Gbx", "uid-v"),
+              _track("nif", "Niflheim", "nif.Map.Gbx", "uid-n")]  # fmt: skip
+    nif, vac = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    assert vac.fastest_inputs is not None
+    assert (vac.fastest_inputs.seconds, vac.fastest_inputs.source) == (
+        15.49, "fine-tuned driver, best of 2000 copies"
+    )  # fmt: skip
+    assert fastest_single_lap_s(vac) == 15.49
+    assert nif.fastest_inputs is not None and nif.fastest_inputs.seconds == 16.605
+    assert nif.tuned is not None and nif.tuned.tuned_s == 16.615  # the copy's fine-tune
+    # A fine-tune timed on delayed test starts flatters the lap: it is not counted.
+    (auto / "champion-30" / "status.json").write_text(
+        json.dumps({"state": "done", "current_ms": 16_528.0, "start_kind": "delayed"}),
+        encoding="utf-8",
+    )
+    nif, _vac = map_records(tracks, scan_runs(tmp_path), tmp_path)
+    assert nif.tuned is None
+
+
+def test_the_maps_page_takes_the_players_pb_from_their_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tmrl_speedrun import replay_file
+    from tmrl_speedrun.panel_records import map_records
+
+    # The game's PB replays: two of one map (the newest counts), one of another, one that is
+    # not a PB replay by its name, and one whose header gives no time.
+    saves = tmp_path / "Autosaves"
+    saves.mkdir()
+    heads = {
+        "me_a_PersonalBest_TimeAttack.Replay.Gbx": ("uid-v", 16_000),
+        "me_b_PersonalBest_TimeAttack.Replay.Gbx": ("uid-v", 15_786),
+        "me_c_PersonalBest_TimeAttack.Replay.Gbx": ("uid-n", 16_638),
+        "me_d_Other.Replay.Gbx": ("uid-x", 1_000),
+        "me_e_PersonalBest_TimeAttack.Replay.Gbx": ("uid-y", None),
+    }
+    for index, name in enumerate(heads):
+        (saves / name).write_bytes(b"x")
+        os.utime(saves / name, (1_000 + index, 1_000 + index))
+    monkeypatch.setattr(
+        replay_file, "read_header",
+        lambda path: replay_file.ReplayHeader(heads[path.name][0], "map", heads[path.name][1]),
+    )  # fmt: skip
+    pbs = replay_file.pb_times(saves)
+    assert pbs == {"uid-v": 15.786, "uid-n": 16.638}
+    assert replay_file.pb_times(tmp_path / "missing") == {}
+    # The Maps page: a replay's PB where there is one, else the line's lap, said so.
+    tracks = [_track("vac", "Vacanza", "abc.Map.Gbx", "uid-v", pb=16.19),
+              _track("fall", "Fall", "f.Map.Gbx", "uid-f", pb=20.48),
+              _track("new", "New", "n.Map.Gbx", "uid-z")]  # fmt: skip
+    fall, new, vac = map_records(tracks, [], None, pbs=pbs)
+    assert (vac.pb_s, vac.pb_source) == (15.786, "replay")
+    assert (fall.pb_s, fall.pb_source) == (20.48, "line")
+    assert (new.pb_s, new.pb_source) == (None, "")
+    (vac_only,) = map_records(tracks[:1], [])  # no replays read: the line's lap, as before
+    assert (vac_only.pb_s, vac_only.pb_source) == (16.19, "line")

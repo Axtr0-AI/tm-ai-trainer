@@ -926,6 +926,15 @@ def hold_band_of(plan: dict[str, Any], args: argparse.Namespace) -> float:
     return band
 
 
+def soft_pedals_of(args: argparse.Namespace) -> float:
+    """The soft pedal goals' scale (``--soft-pedals``; 0: one mode per state, as before)."""
+
+    soft = float(getattr(args, "soft_pedals", 0.0) or 0.0)
+    if not (math.isfinite(soft) and soft >= 0.0):
+        raise SystemExit("--soft-pedals must be a number of at least 0")
+    return soft
+
+
 def parse_spread(text: str) -> str | float:
     if text in ("formula", "match"):
         return text
@@ -967,6 +976,12 @@ def train_student(
     labels = np.concatenate(
         [data["label"][mask].astype(np.int64) for data, mask in zip(rounds, keep, strict=True)]
     )
+    soft = soft_pedals_of(args)
+    mode_goal: Any = targets.mode[labels]
+    if soft > 0.0:
+        values = np.concatenate([data["q"][mask] for data, mask in zip(rounds, keep, strict=True)])
+        mode_goal = distill.soft_modes(values, targets, soft)
+        say(f"student-{number}: pedal goals as shares of the four modes (scale {soft:g})")
     network = plan["backend"].get("network")
     actor = new_actor(config, int(plan["observation_dim"]), network)
     if number > 1:
@@ -977,12 +992,13 @@ def train_student(
         f"({steps} steps of {args.batch})")  # fmt: skip
     clamp = float(plan["steer_clamp"])
     fitted = distill.fit_student(
-        actor, obs, targets.goal[labels], targets.mode[labels], steps=steps,
+        actor, obs, targets.goal[labels], mode_goal, steps=steps,
         batch_size=args.batch, learning_rate=args.lr, final_rate=args.lr_end, clip=args.clip,
         label_smoothing=float(plan["label_smoothing"]), steer_clamp=clamp,
         hold_weight=hold_weight_of(plan, args), hold_band=hold_band_of(plan, args),
         seed=lap_seed(plan["seed"], 1000, number), log=say,
     )  # fmt: skip
+    fitted["soft_pedals"] = soft  # recorded with the student (0: one mode per state)
     # The steering spread, from the newest round's states (the student's own driving from
     # round 1 on).
     newest = rounds[-1]
@@ -1909,6 +1925,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="where on a full-lock label the hold begins (default: the plan's, 0.95); 0 holds "
         "every full-lock label, which also pulls a copy that steers short of full lock up to "
         "it (for a teacher that steers at full lock much of the time)",
+    )
+    fitting.add_argument(
+        "--soft-pedals",
+        type=float,
+        default=0.0,
+        help="experimental: learn the teacher's pedal choice as shares of the four modes, by "
+        "the softmax of its action values at this many times the states' median gap between "
+        "the two best actions (0, the default: one mode per state)",
     )
     fitting.add_argument(
         "--spread",

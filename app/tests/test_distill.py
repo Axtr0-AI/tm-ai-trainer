@@ -561,3 +561,39 @@ def test_the_seeded_state_starts_the_leagues_learner_as_planned(tmp_path: Path) 
         distill.verify_seeded_learner(
             config, OBS, {**state, "actor": narrow.state_dict()}, critic_warmup=1, folder=tmp_path
         )
+
+
+def test_soft_pedal_goals_keep_near_ties_and_clear_choices_and_can_be_fitted() -> None:
+    actions = ActionSet(3, True)
+    targets = distill.action_targets(actions)
+    # Two states over the twelve actions: in the first, two actions of different pedal
+    # modes are worth the same (a tie); in the second one action is far ahead.
+    q = np.zeros((2, 12))
+    coast, gas = (int(np.flatnonzero(targets.mode == mode)[0]) for mode in (0, 1))
+    q[0] = -10.0
+    q[0, [coast, gas]] = 1.0
+    q[1] = -10.0
+    q[1, gas] = 1.0
+    q[1, coast] = 0.0
+    shares = distill.soft_modes(q, targets, 1.0)
+    assert shares.shape == (2, 4) and np.allclose(shares.sum(axis=1), 1.0)
+    assert shares[0, 0] == pytest.approx(0.5, abs=1e-3)  # the tie stays a tie
+    assert shares[0, 1] == pytest.approx(0.5, abs=1e-3)
+    assert shares[1, 1] > 0.7 and shares[1, 0] < 0.3  # the clear choice stays clear
+    # A smaller scale is closer to one mode per state.
+    assert distill.soft_modes(q, targets, 0.1)[1, 1] > shares[1, 1]
+    with pytest.raises(distill.DistillError):
+        distill.soft_modes(q, targets, 0.0)
+    with pytest.raises(distill.DistillError):
+        distill.soft_modes(q[:, :5], targets, 1.0)
+    # The student is fitted to shares as to labels.
+    teacher = IQNLearner(8, _tiny(), seed=7)
+    _shaken(teacher.actor, seed=8, size=0.2)
+    states = _states(600, size=8, seed=9)
+    values, labels = distill.label_states(teacher.actor, states)
+    actor = _new_learner(_config((32, 32)), 8).actor
+    report = distill.fit_student(
+        actor, states, targets.goal[labels], distill.soft_modes(values, targets, 1.0),
+        steps=200, batch_size=128, seed=1,
+    )  # fmt: skip
+    assert report["states"] == 600 and math.isfinite(report["pedal_loss"])

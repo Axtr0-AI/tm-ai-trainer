@@ -887,7 +887,14 @@ def lap(args: argparse.Namespace) -> int:
         )
         (out / "lap.json").write_text(
             json.dumps(
-                {"finish_ms": lap_ms, "exported_finish_ms": exported, "inputs": name, **note},
+                {
+                    "finish_ms": lap_ms,
+                    "exported_finish_ms": exported,
+                    "inputs": name,
+                    # The run it was driven on: the Maps page files the lap under its map.
+                    "run": args.run,
+                    **note,
+                },
                 indent=2,
             ),
             encoding="utf-8",

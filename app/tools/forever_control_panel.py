@@ -2910,6 +2910,55 @@ def new_run_arguments(settings: PanelSettings, config_name: str) -> list[str]:
     return arguments
 
 
+def player_pbs() -> dict[str, float]:
+    """The player's personal best on each map from the game's PB replays (by map id); empty
+    when they cannot be read. Only the replays' headers are read."""
+
+    try:
+        from tmrl_speedrun.replay_file import pb_times
+
+        return pb_times()
+    except Exception:  # the Maps page then shows the reward lines' laps, as before
+        return {}
+
+
+def pb_words(record: MapRecord) -> str:
+    """A map's PB as the Maps page shows it: from the player's PB replay, or the lap its
+    reward line was made from, said so (that lap need not be a PB)."""
+
+    if record.pb_s is None:
+        return "-"
+    text = f"{record.pb_s:.3f} s"
+    return text if record.pb_source != "line" else f"{text} (line's lap)"
+
+
+# The first words of IQN + SAC's own lines (tools/handover.py), which come on its stderr.
+HANDOVER_LINE_MARKS = ("IQN + SAC", "[step ")
+
+
+def handover_step_to_show(run_name: str) -> str | None:
+    """The league to show while IQN + SAC runs a step before its last: ``<run>-sac`` in
+    step 1, ``<run>-iqn`` in steps 2 and 3 (the copy has no league of its own); None once the
+    last step has started, for a run that is no IQN + SAC run, or before the step's league
+    has a folder."""
+
+    try:
+        from handover import COPY, FINAL, IQN, SAC, read_state, step_record
+
+        state = read_state(run_name)
+        if not state["steps"] or step_record(state, FINAL).get("started"):
+            return None
+        if not step_record(state, SAC)["done"]:
+            league = f"{run_name}-sac"
+        elif not step_record(state, IQN)["done"] or not step_record(state, COPY)["done"]:
+            league = f"{run_name}-iqn"
+        else:
+            return None
+    except Exception:  # a record that cannot be read must not break the panel
+        return None
+    return league if (RUNS_ROOT / league).is_dir() else None
+
+
 def handover_in_progress(run_name: str) -> bool:
     """Whether ``run_name`` is an IQN + SAC run stopped before its last step (its steps'
     record, runs/handover/<run>/handover.json, says so)."""
@@ -5780,6 +5829,10 @@ class ControlPanel:
         self._load_monitor()
         self.child: subprocess.Popen[bytes] | None = None
         self.child_kind: str | None = None
+        # The run the child was started for: the one Stop acts on, also while the dashboard
+        # shows a step of it (IQN + SAC's leagues before its last step).
+        self.child_run: str | None = None
+        self._next_handover_look = 0.0
         self.child_exit: int | None = None
         # Sessions of this folder's trainer started outside the panel, and sessions of another
         # copy of the trainer (another folder) on this PC: never the panel's own to stop.
@@ -5816,6 +5869,9 @@ class ControlPanel:
         self._steps = StepTracker()  # when the champion of the run on screen got faster
         # The Maps and Tests pages read many folders: a thread does, at most one at a time.
         self._scanning: set[str] = set()
+        # What the Maps and Tests pages show now: a look that finds the same is not redrawn
+        # (redrawing a whole page every minute made it flash).
+        self._page_shown: dict[str, Any] = {}
         self._next_scan: dict[str, float] = {"maps": 0.0, "tests": 0.0}
         # A newer version of the trainer: the one the website offers, and how far an
         # update has got ("", "offered", "working", "done" or "failed").
@@ -6202,7 +6258,9 @@ class ControlPanel:
         def work() -> None:
             try:
                 result: Any = (
-                    map_records(tracks(), scan_runs(PROJECT_ROOT), PROJECT_ROOT)
+                    map_records(
+                        tracks(), scan_runs(PROJECT_ROOT), PROJECT_ROOT, pbs=player_pbs()
+                    )
                     if page == "maps"
                     else scan_queues(PROJECT_ROOT)
                 )
@@ -6259,6 +6317,9 @@ class ControlPanel:
     def _show_maps(self, records: list[MapRecord] | str | None) -> None:
         """Fill the Maps page: the fastest the AI has been on each map."""
 
+        if records is not None and self._page_shown.get("maps") == records:
+            return  # nothing new since the last look: the page stays as it is
+        self._page_shown["maps"] = records
         self._page_head(
             self.maps_page,
             "Fastest on each map",
@@ -6300,7 +6361,7 @@ class ControlPanel:
                     "-" if champion is None else f"{champion.champion_s:.3f} s",
                     "-" if single is None else f"{single:.3f} s",
                     "-" if record.tuned is None else f"{record.tuned.tuned_s:.3f} s",
-                    "-" if record.pb_s is None else f"{record.pb_s:.3f} s",
+                    "-" if record.pb_s is None else pb_words(record),
                     against,
                     ("no run yet" if champion is None else champion.label, INK_2),
                     (f"{record.runs}", INK_2),
@@ -6419,6 +6480,9 @@ class ControlPanel:
     def _show_tests(self, queues: list[QueueView] | str | None) -> None:
         """Fill the Tests page: the test queues, the running one first."""
 
+        if queues is not None and self._page_shown.get("tests") == queues:
+            return  # nothing new since the last look: the page stays as it is
+        self._page_shown["tests"] = queues
         self._page_head(
             self.tests_page,
             "Tests",
@@ -8409,6 +8473,26 @@ class ControlPanel:
         elif now - self._outside_seen > OUTSIDE_GRACE_S:
             self._leave_outside_run("the session started outside this panel has ended")
 
+    def _follow_handover_step(self) -> None:
+        """While IQN + SAC runs its first steps, show the league of the step that is
+        running (its own folder is empty until the last step). Start and Stop still act on
+        the run as a whole (``child_run``)."""
+
+        run = self.child_run
+        if not run or self._outside is not None:
+            return
+        want = handover_step_to_show(run) or run
+        if want == self.run_name:
+            return
+        self._switch_run(want)
+        self._refresh_tiles()
+        self._append_log(
+            f"Showing league '{want}', the step of IQN + SAC that is running; Stop stops "
+            f"run '{run}' as a whole."
+            if want != run
+            else f"Showing run '{run}': IQN + SAC's last step, the league itself, has started."
+        )
+
     def _leave_outside_run(self, why: str) -> None:
         """Back to the run chosen in Settings, if another one is on screen."""
 
@@ -8633,7 +8717,7 @@ class ControlPanel:
         Another copy's session is not counted (``others``): it is not the panel's to stop."""
 
         if self.child is not None and self.child.poll() is None:
-            return True, self.child_kind, self.run_name
+            return True, self.child_kind, self.child_run or self.run_name
         if self.external:
             # Prefer the session of the run on screen when several are running.
             for _pid, kind, run in self.external:
@@ -8969,6 +9053,7 @@ class ControlPanel:
             self._append_log(f"Could not start: {exc}", error=True)
             return
         self.child_kind = kind
+        self.child_run = self.run_name
         self.child_exit = None
         self.child_started_at = time.time()  # what the session-end record must be newer than
         self.stop_requested_at = None
@@ -9093,7 +9178,9 @@ class ControlPanel:
                 if kind == "hotkey":
                     self._on_hotkey(int(payload))
                 elif kind == "stderr":
-                    self._append_log(str(payload), error=True)
+                    text = str(payload)
+                    # IQN + SAC's own lines say how its steps go: they are not errors.
+                    self._append_log(text, error=not text.startswith(HANDOVER_LINE_MARKS))
                 elif kind == "track_added":
                     self._on_track_added(*payload)
                 elif kind == "capture_status":
@@ -9134,6 +9221,8 @@ class ControlPanel:
             self._look_for_update()
         if self.child is not None and self.child.poll() is not None and self.child_exit is None:
             self.child_exit = self.child.returncode
+            if self._outside is None and self.child_run and self.run_name != self.child_run:
+                self._switch_run(self.child_run)  # back from a step of IQN + SAC
             what = "Training" if self.child_kind == "train" else "Champion play"
             if self.child_exit == 0:
                 self._append_log(f"{what} finished.")
@@ -9157,6 +9246,14 @@ class ControlPanel:
             if self.closing:
                 self._shutdown()
                 return False
+        if (
+            self.child is not None
+            and self.child.poll() is None
+            and self.child_kind == "train"
+            and now >= self._next_handover_look
+        ):
+            self._next_handover_look = now + 5.0
+            self._follow_handover_step()
         if now >= self._next_external_scan and (
             self.child is None or self.child.poll() is not None
         ):
