@@ -550,7 +550,8 @@ def test_qrsac_only_options_are_refused_for_a_ppo_learner(tmp_path: Path) -> Non
         ({"network": "simba-v1"}, "plain layers"),
         ({"average_decay": 0.99}, "running average"),
         ({"replay_on_card": True}, "replay on the graphics card"),
-        ({"lean_update": True}, "lean or fast"),
+        ({"lean_update": True}, "lean, fast or graph"),
+        ({"graph_update": True}, "lean, fast or graph"),
     ):
         with pytest.raises(ValueError, match=words):
             _shared(tmp_path, _tiny(), **options)

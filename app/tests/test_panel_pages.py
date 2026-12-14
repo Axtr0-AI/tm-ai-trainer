@@ -63,6 +63,18 @@ def test_a_laps_speed_comes_from_how_far_apart_its_rows_are() -> None:
     assert lap_picture([(0.0, 0.0, 0.0)]) is None
 
 
+def test_the_finish_is_no_drop_in_speed() -> None:
+    points = [(float(index) * 5.0, 0.0, 0.0) for index in range(60)]  # 360 km/h throughout
+    # The finish crossed 0.4 of the way through the last step, or written once more.
+    for end in ((points[-1][0] + 2.0, 0.0, 0.0), points[-1]):
+        lap = lap_picture([*points, end])
+        assert lap is not None
+        assert min(lap.speeds_kmh[-5:]) == pytest.approx(360.0)
+    # Only the last step: a car that stops for good still shows its stop.
+    stopped = lap_picture([*points, *[points[-1]] * 6])
+    assert stopped is not None and stopped.speeds_kmh[-1] == pytest.approx(0.0)
+
+
 def test_the_slow_point_is_the_bottom_of_the_corner_and_the_start_is_not_one() -> None:
     lap = lap_picture(_lap_with_one_corner())
     assert lap is not None
@@ -138,6 +150,11 @@ def test_the_progress_line_says_how_long_since_a_faster_champion() -> None:
     stuck = champion_trend(old, now, running=True, has_champion=True, stall_minutes=120)
     assert stuck.state == "stuck" and "1 h 30 min" in stuck.text
     assert "fine-tuning takes over at 2 h" in stuck.text
+    # A race of minutes (G - Sanded Scree's 7) is never fine-tuned: no hand-over is promised.
+    long = [ChampionStep(now - 5400, 438.4, 2.0)]
+    stuck_long = champion_trend(long, now, running=True, has_champion=True, stall_minutes=120)
+    assert stuck_long.state == "stuck" and "takes over" not in stuck_long.text
+    assert "races this long are not fine-tuned" in stuck_long.text
     stopped = champion_trend(old, now, running=False, has_champion=True)
     assert stopped.state == "idle" and stopped.text.startswith("Last faster champion")
     assert champion_trend(old, now, running=True, has_champion=False).text == ""
@@ -277,7 +294,7 @@ def test_a_maps_fastest_lap_with_kept_inputs_is_named_for_copying(tmp_path: Path
     (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
     lap = record.fastest_inputs
     assert lap is not None and (lap.seconds, lap.run, lap.source) == (
-        17.75, "q-test-b", "fastest training lap"
+        17.75, "q-test-b", "fastest lap from the start"
     )  # fmt: skip
     assert lap.path == copy / "runs" / "forever" / "q-test-b" / BEST_LAP_INPUTS
     # A fine-tuned champion's lap from the start counts too, when it is faster.
@@ -425,7 +442,7 @@ def test_before_any_finish_the_furthest_run_is_shown_and_offered_for_copying(
     (near / BEST_LAP_INPUTS).write_text("0 accel 1\n", encoding="utf-8")
     (record,) = map_records(tracks, scan_runs(tmp_path), tmp_path)
     assert record.furthest_run is None and record.fastest_inputs is not None
-    assert record.fastest_inputs.source == "fastest training lap"
+    assert record.fastest_inputs.source == "fastest lap from the start"
 
 
 def test_a_live_game_run_belongs_to_the_map_of_its_track(tmp_path: Path) -> None:
@@ -680,3 +697,83 @@ def test_the_maps_page_takes_the_players_pb_from_their_replays(
     assert (new.pb_s, new.pb_source) == (None, "")
     (vac_only,) = map_records(tracks[:1], [])  # no replays read: the line's lap, as before
     assert (vac_only.pb_s, vac_only.pb_source) == (16.19, "line")
+
+
+def test_the_fastest_lap_from_the_start_counts_test_laps_and_the_champions_own(
+    tmp_path: Path,
+) -> None:
+    from tmrl_speedrun.panel_records import fastest_lap_from_start_s
+
+    root = tmp_path / "hilly-1"
+    root.mkdir()
+    assert fastest_lap_from_start_s(root) is None
+    (root / "status.json").write_text(
+        json.dumps({"counters": {"best_training_finish_ms": 18041}}), encoding="utf-8"
+    )
+    # A champion test's lap from the start, kept with its inputs: faster than any training lap.
+    (root / "best-lap.json").write_text(json.dumps({"finish_ms": 18011}), encoding="utf-8")
+    assert fastest_lap_from_start_s(root) == 18.011
+    # The standing champion's own lap counts where it is faster ...
+    (root / "league-best.json").write_text(json.dumps({"sequence": 32}), encoding="utf-8")
+    (root / "champion-lap-inputs.txt").write_text("0 accel 1\n", encoding="utf-8")
+    lap = {"finish_ms": 18002, "champion": {"sequence": 32}}
+    (root / "champion-lap.json").write_text(json.dumps(lap), encoding="utf-8")
+    assert fastest_lap_from_start_s(root) == 18.002
+    # ... but not an earlier champion's.
+    (root / "league-best.json").write_text(json.dumps({"sequence": 33}), encoding="utf-8")
+    assert fastest_lap_from_start_s(root) == 18.011
+
+
+def test_the_fastest_lap_from_the_start_counts_a_fine_tuned_champions_lap(
+    tmp_path: Path,
+) -> None:
+    from tmrl_speedrun.panel_records import (
+        SET_ASIDE_FOLDER_NAME,
+        fastest_lap_from_start_s,
+        fine_tuned_laps_s,
+    )
+    from tmrl_speedrun.shared_learner import SET_ASIDE_FOLDER
+
+    assert SET_ASIDE_FOLDER_NAME == SET_ASIDE_FOLDER
+    root = tmp_path / "runs" / "forever" / "hilly-1"
+    root.mkdir(parents=True)
+    (root / "best-lap.json").write_text(json.dumps({"finish_ms": 17909}), encoding="utf-8")
+    lap = tmp_path / "runs" / "polish" / "auto" / "hilly-1" / "champion-23" / "lap"
+    lap.mkdir(parents=True)
+    record = {"finish_ms": 17895, "inputs": "lap-17.895s.txt"}
+    (lap / "lap.json").write_text(json.dumps(record), encoding="utf-8")
+    # Without its inputs it is not a lap that is kept.
+    assert fastest_lap_from_start_s(root) == 17.909
+    (lap / "lap-17.895s.txt").write_text("0 accel 1\n", encoding="utf-8")
+    assert fine_tuned_laps_s(root) == [17.895]
+    assert fastest_lap_from_start_s(root) == 17.895
+    # Records set aside for new kill blocks after it was made: it goes with them.
+    later = root / SET_ASIDE_FOLDER_NAME / "2026-11-30-120000"
+    later.mkdir(parents=True)
+    made = (lap / "lap.json").stat().st_mtime
+    os.utime(later, (made + 60, made + 60))
+    assert fine_tuned_laps_s(root) == []
+    assert fastest_lap_from_start_s(root) == 17.909
+    # A fine-tune made after that counts again.
+    os.utime(lap / "lap.json", (made + 120, made + 120))
+    assert fastest_lap_from_start_s(root) == 17.895
+
+
+def test_a_lap_that_leaves_the_maps_line_is_found_where_and_how_far() -> None:
+    from tmrl_speedrun.panel_lap import line_departures, line_distances
+
+    # The line runs straight along z; the lap follows it, swings 30 m out for 1 s, comes back.
+    line = [(0.0, 0.0, float(z)) for z in range(0, 201, 4)]
+    points = []
+    for row in range(101):
+        z = 2.0 * row
+        out = 30.0 if 40 <= row <= 59 else 5.0
+        points.append((out, 0.0, z))
+    lap = lap_picture(points, 0.05)
+    assert lap is not None
+    assert line_distances(points, line)[0] == pytest.approx(5.0)
+    (away,) = line_departures(lap, line)
+    assert (away.start, away.end, away.worst_m) == (40, 59, pytest.approx(30.0))
+    # A shorter swing than half a second is a wide line, not a way of its own.
+    short = [(30.0 if 40 <= row <= 45 else 5.0, 0.0, 2.0 * row) for row in range(101)]
+    assert line_departures(lap_picture(short, 0.05), line) == []  # type: ignore[arg-type]

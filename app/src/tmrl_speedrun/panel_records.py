@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from tmrl_speedrun.forever_league import fine_tune_too_long
 from tmrl_speedrun.forever_training import (
     CHAMPION_LAP_INPUTS,
     CHAMPION_LAP_RECORD,
@@ -146,7 +147,10 @@ def champion_trend(
     if minutes < STUCK_AFTER_MIN:
         return Trend("slowing", f"Slowing  ·  no faster champion for {ago_words(since_s)}")
     text = f"Stuck  ·  no faster champion for {ago_words(since_s)}"
-    if stall_minutes is not None and minutes < stall_minutes:
+    if stall_minutes is not None and fine_tune_too_long(last.seconds * 1000):
+        # The trainer fine-tunes races of a minute or less only (train_forever.py).
+        text += "  ·  races this long are not fine-tuned: training goes on"
+    elif stall_minutes is not None and minutes < stall_minutes:
         text += f"  ·  fine-tuning takes over at {ago_words(stall_minutes * 60)}"
     return Trend("stuck", text)
 
@@ -230,6 +234,35 @@ def read_tuned_s(
     return _lap_seconds(state.get("current_ms"), below_ms)
 
 
+def league_nonfinish_score_ms(root: Path, status: dict[str, Any]) -> int | None:
+    """What a test lap that does not finish scores in a league, from its cars' own
+    status.json; ``None`` when no car says. The cars are the ones the league's status lists,
+    else the folders named ``<league>-m<n>``. A league's own status said nothing of it before
+    2026-12-04, and read without it every lap over 2:00 looked unfinished (G - Sanded Scree's
+    7:39.853 finish was shown as a furthest run that did not finish)."""
+
+    league = status.get("league")
+    rows = league.get("members") if isinstance(league, dict) else None
+    names = [str(row["name"]) for row in rows or () if isinstance(row, dict) and row.get("name")]
+    folders = [root.parent / name for name in names] or sorted(root.parent.glob(f"{root.name}-m*"))
+    for folder in folders:
+        value = _read_json(folder / STATUS_FILE).get("nonfinish_score_ms")
+        if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+            return int(value)
+    return None
+
+
+def status_nonfinish_score_ms(root: Path, status: dict[str, Any]) -> int:
+    """A run's non-finish score: its status.json's, or for a league whose status does not
+    say, its cars' (``league_nonfinish_score_ms``); else the usual 120 s."""
+
+    if "nonfinish_score_ms" not in status and isinstance(status.get("league"), dict):
+        found = league_nonfinish_score_ms(root, status)
+        if found is not None:
+            return max(NONFINISH_SCORE_MS, found)
+    return run_nonfinish_score_ms(status)
+
+
 def read_run_record(root: Path, tree: str = "") -> RunRecord | None:
     """What a run folder says of its best; ``None`` for a folder that is not a run."""
 
@@ -247,7 +280,7 @@ def read_run_record(root: Path, tree: str = "") -> RunRecord | None:
     if not isinstance(map_uid, str) or not map_uid:
         map_uid = _track_map_uid(root, track_id)
     laps = counters.get("training_episodes")
-    nonfinish = run_nonfinish_score_ms(status)  # 120 s for a run from before it was written
+    nonfinish = status_nonfinish_score_ms(root, status)  # 120 s for a run from before it
     return RunRecord(
         run=root.name,
         tree=tree,
@@ -332,7 +365,9 @@ _TUNED_LAP = re.compile(r"^lap-(\d+(?:\.\d+)?)s\.txt$")
 # run's in its folder, a league's beside its board (league-best.json, whose sequence it names).
 LEAGUE_BEST_RECORD = "league-best.json"
 # What each kind of kept lap is called where it is shown.
-TRAINING_LAP_LABEL = "fastest training lap"
+# best-lap.json keeps any car's fastest lap from the standard start: a training lap or a
+# champion test's lap (tickgym_environment._keep_best_lap).
+TRAINING_LAP_LABEL = "fastest lap from the start"
 CHAMPION_LAP_LABEL = "champion's lap from the start"
 TUNED_LAP_LABEL = "fine-tuned champion"
 # Before any car finishes: the furthest a car got (tickgym_environment's names).
@@ -383,7 +418,7 @@ def furthest_words(record: Any) -> tuple[str, str] | None:
 
 
 def furthest_tile(record: Any, recent_average: float | None) -> tuple[str, str] | None:
-    """What the "Best training lap" tile shows before the first finish: the furthest run
+    """What the "Fastest lap" tile shows before the first finish: the furthest run
     ever, and the furthest the last 20 training laps got on average."""
 
     words = furthest_words(record)
@@ -513,6 +548,56 @@ def champion_lap(root: Path, record: RunRecord) -> LapFile | None:
     return LapFile(inputs, seconds, record.run, CHAMPION_LAP_LABEL)
 
 
+def fastest_lap_from_start_s(root: Path) -> float | None:
+    """The fastest lap a run's cars drove from the standard start: its kept fastest lap
+    (best-lap.json, any car's lap from the start, a training lap or a champion test's), its
+    standing champion's own lap, or the lap a fine-tune of its champion drove
+    (``fine_tuned_laps_s``), whichever is fastest; ``None`` when it has none. The league's
+    own count of training laps leaves the champion tests' laps out."""
+
+    nonfinish_ms = status_nonfinish_score_ms(root, _read_json(root / STATUS_FILE))
+    kept = _lap_seconds(_read_json(root / BEST_LAP_RECORD).get("finish_ms"), nonfinish_ms)
+    record = RunRecord(root.name, "", "", "", None, None, 0, None, nonfinish_ms=nonfinish_ms)
+    champion = champion_lap(root, record)
+    found = [s for s in (kept, None if champion is None else champion.seconds) if s is not None]
+    found += fine_tuned_laps_s(root, nonfinish_ms)
+    return min(found) if found else None
+
+
+# Where a league puts its records when the map's kill blocks change (shared_learner's
+# SET_ASIDE_FOLDER): <run>/before-new-blocks/<date-time>/.
+SET_ASIDE_FOLDER_NAME = "before-new-blocks"
+
+
+def fine_tuned_laps_s(root: Path, below_ms: float = NONFINISH_SCORE_MS) -> list[float]:
+    """The laps from the standard start that the automatic fine-tunes of a run's champions
+    drove (``runs/polish/auto/<run>/<champion>/lap/lap.json`` beside the run's
+    ``runs/forever``), each as seconds. A lap made before the run's records were last set
+    aside for new kill blocks is left out, as that fastest lap was: it may drive where a
+    block stands now."""
+
+    if len(root.parents) < 3:
+        return []
+    polish = root.parents[2] / POLISH_FOLDER / root.name
+    set_aside = root / SET_ASIDE_FOLDER_NAME
+    since: float | None = None
+    with contextlib.suppress(OSError):
+        stamps = [folder.stat().st_mtime for folder in set_aside.iterdir() if folder.is_dir()]
+        since = max(stamps) if stamps else None
+    laps: list[float] = []
+    with contextlib.suppress(OSError):
+        for record_path in polish.glob("*/lap/lap.json"):
+            record = _read_json(record_path)
+            seconds = _lap_seconds(record.get("finish_ms"), below_ms)
+            inputs = record_path.parent / str(record.get("inputs") or "")
+            if seconds is None or not inputs.is_file():
+                continue
+            if since is not None and record_path.stat().st_mtime <= since:
+                continue
+            laps.append(seconds)
+    return laps
+
+
 @dataclass(frozen=True, slots=True)
 class MapRecord:
     """One map: the fastest the AI has been on it, whichever run did it."""
@@ -532,6 +617,32 @@ class MapRecord:
     # Where ``pb_s`` comes from: "replay", the player's PB replay in the game's folder;
     # "line", the lap the map's reward line was made from (not necessarily a PB); "" none.
     pb_source: str = ""
+    # The map's brute-force best (tools/brute_force.py): a list of inputs, not the AI, so
+    # it is kept and shown apart from every time above.
+    brute: LapFile | None = None
+
+
+# The brute force of a map's best lap (tools/brute_force.py) keeps its best apart from the
+# AI's runs, in runs/brute/<map uid>/: best.json (its time) and best-inputs.txt (its inputs).
+BRUTE_FOLDER = ("runs", "brute")
+BRUTE_RECORD = "best.json"
+BRUTE_INPUTS = "best-inputs.txt"
+BRUTE_LABEL = "brute force (not the AI)"
+
+
+def brute_lap(project_root: Path, map_uid: str) -> LapFile | None:
+    """A map's brute-force best: its inputs and time, or ``None`` when it has none."""
+
+    if not map_uid or not re.fullmatch(r"[A-Za-z0-9_-]+", map_uid):
+        return None
+    root = project_root.joinpath(*BRUTE_FOLDER, map_uid)
+    finish = _read_json(root / BRUTE_RECORD).get("finish_ms")
+    inputs = root / BRUTE_INPUTS
+    if isinstance(finish, bool) or not isinstance(finish, int) or finish <= 0:
+        return None
+    if not inputs.is_file():
+        return None
+    return LapFile(inputs, finish / 1000, "", BRUTE_LABEL)
 
 
 def fastest_single_lap_s(record: MapRecord) -> float | None:
@@ -641,6 +752,7 @@ def map_records(
                     min(champion_laps, key=lambda lap: lap.seconds) if champion_laps else None
                 ),
                 furthest_run=max(furthest, key=lambda pair: pair[0])[1] if furthest else None,
+                brute=None if project_root is None else brute_lap(project_root, uid),
             )
         )
     return sorted(records, key=lambda record: record.name.lower())

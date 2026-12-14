@@ -876,3 +876,75 @@ def test_a_trail_that_keeps_the_order_keeps_its_protection(tmp_path: Path) -> No
     car._terminal_sealed = True
     car.reset()
     assert not car._order_disproven and not car._keep_order
+
+
+# --------------------------------------------------------------------------------------
+# 2026-11-30: a line from the player's lap marks every checkpoint (5 - Mania Plastic Park,
+# where cars went round 2 of 4 checkpoints, were paid to the end and never finished)
+# --------------------------------------------------------------------------------------
+
+
+def _gates(*xs: float, z: float = 0.0) -> list[Any]:
+    """Checkpoints across a road along x: one trigger box 2 m deep at each x."""
+
+    from tmrl_speedrun.lap_recorder import CheckpointBoxes
+
+    return [
+        CheckpointBoxes(np.array([[x - 1.0, 0.0, z - 8.0]]), np.array([[x + 1.0, 10.0, z + 8.0]]))
+        for x in xs
+    ]
+
+
+def test_a_recorded_lap_counts_each_checkpoint_it_goes_through() -> None:
+    positions = np.array([(float(x), 5.0, 0.0) for x in range(0, 301, 3)])
+    counts = track_builder.checkpoint_counts(positions, _gates(100.5, 200.0))
+    assert counts is not None
+    x = positions[:, 0]
+    assert counts[x < 98.0].max() == 0
+    assert set(counts[(x > 103.0) & (x < 197.0)].tolist()) == {1}
+    assert counts[-1] == 2
+    # The order is the lap's, whatever order the map lists its checkpoints in.
+    assert np.array_equal(track_builder.checkpoint_counts(positions, _gates(200.0, 100.5)), counts)
+    # A move between two packets that passes through a box counts, though neither is in it.
+    sparse = np.array([(0.0, 5.0, 0.0), (98.0, 5.0, 0.0), (103.0, 5.0, 0.0), (300.0, 5.0, 0.0)])
+    passed = track_builder.checkpoint_counts(sparse, _gates(100.5), margin_m=0.0)
+    assert passed is not None and passed.tolist() == [0, 0, 1, 1]
+    # A checkpoint the lap did not go through: no counts at all, so the line gets no marks.
+    beside = _gates(150.0, z=25.0)
+    assert track_builder.checkpoint_counts(positions, _gates(100.5) + beside) is None
+
+
+def test_a_line_from_the_players_lap_pays_nothing_past_a_checkpoint_gone_round(
+    tmp_path: Path,
+) -> None:
+    lap = _flat_lap()
+    counts = track_builder.checkpoint_counts(lap.positions, _gates(100.0, 200.0))
+    marked = dataclasses.replace(lap, checkpoints=counts)
+    track, lines = _add(tmp_path, marked, "strict", strict_checkpoints=True)
+    assert track.checkpoint_regression_tolerance == 0
+    assert any("goes round a checkpoint" in line for line in lines)
+    line = Centerline.from_csv(tmp_path / "project" / track.centerline)
+    x = line.points[:, 0]
+    assert set(line.checkpoints[x < 95.0].tolist()) == {1}
+    assert set(line.checkpoints[(x > 112.0) & (x < 195.0)].tolist()) == {2}
+    assert set(line.checkpoints[(x > 212.0) & (x < 295.0)].tolist()) == {3}
+
+    def drive(track: Track, taken: Any) -> float:
+        run = tracks.apply_track(load_config(CHECK_CONFIG), track)
+        centerline = Centerline.from_csv(tmp_path / "project" / track.centerline)
+        tracker = OrderedProgressTracker(centerline, run.progress)
+        arc = 0.0
+        for at in np.arange(0.0, 300.0, 2.0):
+            arc = float(tracker.update((float(at), 5.0, 0.0), taken(at)).arc_length_m)
+        return arc
+
+    assert drive(track, lambda at: int(at >= 100) + int(at >= 200)) == pytest.approx(298, abs=2)
+    # Round the first checkpoint, or the second: paid no further than just past the second.
+    assert drive(track, lambda at: int(at >= 200)) <= 216.0
+    assert drive(track, lambda at: int(at >= 100)) <= 216.0
+    # The first taken 40 m early (a shorter way through it): still followed to the end.
+    assert drive(track, lambda at: int(at >= 60) + int(at >= 200)) == pytest.approx(298, abs=2)
+    # The same lap's line as other numbered lines are made: round the first, paid to the end.
+    lenient, _ = _add(tmp_path, marked, "lenient")
+    assert lenient.checkpoint_regression_tolerance == 1
+    assert drive(lenient, lambda at: int(at >= 200)) == pytest.approx(298, abs=2)

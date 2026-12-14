@@ -59,7 +59,14 @@ from tmrl_speedrun.kill_blocks import (
 from tmrl_speedrun.replay import ReplayBuffer
 from tmrl_speedrun.reward import REWARD_COMPONENTS
 from tmrl_speedrun.safe_load import load_state
-from tmrl_speedrun.scout import FAST_DECISIONS, Detour, PracticeBook, SplitTimes
+from tmrl_speedrun.scout import (
+    FAST_DECISIONS,
+    STUCK_ENDINGS,
+    STUCK_LEAD_S,
+    Detour,
+    PracticeBook,
+    SplitTimes,
+)
 from tmrl_speedrun.shared_learner import RemoteLearnerLink, critics_trained_by, keep_as_backup
 from tmrl_speedrun.start_tries import StartTries
 from tmrl_speedrun.timebase import (
@@ -150,6 +157,7 @@ class ChampionBoard(Protocol):
         actor_payload: dict[str, Any],
         protocol: str,
         lap_from: Path | None = None,
+        details: dict[str, Any] | None = None,
     ) -> bool: ...
 
 
@@ -232,6 +240,13 @@ class ForeverSettings:
     rollback_enabled: bool = True
     # Recorded in run.json and the saved state whenever it is not the legacy one.
     timebase: TimebaseConfig = LEGACY_TIMEBASE
+    # Where laps are exactly repeatable (a gym): a champion's time is its average over this
+    # many fresh starts that no test chose it on (``_time_champion``); 0 keeps the old way,
+    # the average over the first test block, which the candidate won on and so flatters it.
+    champion_timing_laps: int = 0
+    # A re-test promotes only when the candidate is faster by the margin plus this many
+    # standard errors of the start-by-start difference. 0 keeps the fixed margin alone.
+    promote_noise_factor: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.timebase, TimebaseConfig):
@@ -259,6 +274,14 @@ class ForeverSettings:
         ):
             if not math.isfinite(number) or number <= 0:
                 raise ValueError(f"{name} must be finite and positive")
+        if (
+            isinstance(self.champion_timing_laps, bool)
+            or not isinstance(self.champion_timing_laps, int)
+            or self.champion_timing_laps < 0
+        ):
+            raise ValueError("champion_timing_laps must be a non-negative integer")
+        if not math.isfinite(self.promote_noise_factor) or self.promote_noise_factor < 0:
+            raise ValueError("promote_noise_factor must be finite and not negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -795,6 +818,28 @@ def _atomic_torch_save(path: Path, payload: Any, *, backup: Path | None = None) 
 
 def _mean(values: list[int]) -> float:
     return sum(values) / len(values)
+
+
+def _standard_error(values: Sequence[float]) -> float | None:
+    """How far an average of these laps may lie from the driver's true average (one
+    standard error), or ``None`` for fewer than two laps."""
+
+    if len(values) < 2:
+        return None
+    return float(np.std(np.asarray(values, dtype=np.float64), ddof=1) / math.sqrt(len(values)))
+
+
+def _board_details(record: dict[str, Any]) -> dict[str, Any]:
+    """What the league's board keeps beside a champion's time: whether it finishes every
+    lap, and how its time was measured (the panel shows both)."""
+
+    details: dict[str, Any] = {"finished_all": bool(record.get("finished_all", True))}
+    if record.get("timed_on_fresh_starts"):
+        details["timed_on_fresh_starts"] = True
+        for key in ("timing_laps", "timing_spread_ms"):
+            if isinstance(record.get(key), (int, float)):
+                details[key] = record[key]
+    return details
 
 
 def nonfinish_score_ms(race_limit_s: float) -> int:
@@ -1902,13 +1947,28 @@ class ForeverTrainer:
         book = self.practice
         if book is not None:
             before = book.loaded
-            if book.take_shared(environment):
-                # Rebuilding points other cars found drove the simulator: start afresh.
+            kept_before, missed_before = book.stuck_kept, book.stuck_missed
+            driven = book.take_shared(environment)
+            # The moment before where the last race got stuck, driven again and kept.
+            driven += book.take_stuck(environment)
+            if driven:
+                # Rebuilding points drove the simulator: start afresh.
                 reset = self._restart(environment, "practice points rebuilt")
             if book.loaded > before:
                 self.log(
                     f"Rebuilt {book.loaded - before} promising point(s) another car wrote "
                     f"down; {len(book.promising)} held."
+                )
+            if book.stuck_kept > kept_before:
+                self.log(
+                    f"Kept the moment {STUCK_LEAD_S:g} s before where a race got stuck, to "
+                    f"practise from; {len(book.stuck)} held, {book.stuck_cleared} got past "
+                    "and let go so far."
+                )
+            if book.stuck_missed > missed_before:
+                self.log(
+                    "Drove a stuck race again to keep a moment before it, but it did not "
+                    "repeat; nothing kept."
                 )
         practised = None if book is None else book.choose()
         if practised is not None:
@@ -1972,7 +2032,7 @@ class ForeverTrainer:
             changed = self._driver_changed_for(noise_race)
         started_at = float(reset.projection.progress_fraction) if practised is not None else 0.0
         promising_start = practised is not None and practised.promising
-        explored = book is not None and book.exploring
+        explored = book is not None and book.exploring and detour is not None
         marks = LapMarks(started_at)
         # A whole lap is timed to each point of the lap; a practice race is then judged by
         # those times (see ``SplitTimes``).
@@ -2091,11 +2151,15 @@ class ForeverTrainer:
                 practised,
                 fast_from_s=fast_since_s,
                 finished=result.reason == "finish",
+                # Not a race ended by a kill block: those end where they are put on purpose.
+                stuck=result.reason in STUCK_ENDINGS and not result.info.get("kill_block"),
             )
         if self.remote is not None:
             # The rows waiting are this race's: the learner keeps a finished lap apart too,
             # and that is how a faster way found from a saved point gets learned from.
-            self.remote.flush(finished=worth_ms is not None, lap_ms=worth_ms)
+            self.remote.flush(
+                finished=worth_ms is not None, lap_ms=worth_ms, practice=practised is not None
+            )
         counters = self.counters
         counters.training_episodes += 1
         counters.episodes_since_eval += 1
@@ -2451,6 +2515,13 @@ class ForeverTrainer:
         }
         if decision == "promote":
             self._promote(evidence)
+            if _start_variants_supported(environment):
+                # The candidate's laps are the new champion's: laps repeat exactly, so
+                # driving it again on the same starts would only give the same times.
+                self._champion_laps = {
+                    index: dataclasses.replace(lap, role="champion")
+                    for index, lap in enumerate(candidate)
+                }
         elif not self.settings.rollback_enabled:
             evidence["decision"] = "keep"
         elif decision == "rollback":
@@ -2462,18 +2533,39 @@ class ForeverTrainer:
                 self._rollback(evidence)
         self.counters.episodes_since_eval = 0
         self.last_eval = evidence
-        # A champion's time is its average over the first block's starts, the set every
-        # test (and every league member) measures, whatever the re-test added.
         first_candidate, first_champion = candidate[:per_block], champion[:per_block]
-        if evidence["decision"] == "promote":
+        if self.settings.champion_timing_laps > 0 and _start_variants_supported(environment):
+            # A champion's time is its average over fresh starts that no test chose it on:
+            # the starts it won on flatter it (on a 7-minute race by seconds). Timed once
+            # per champion; its laps are remembered like every champion lap.
+            if evidence["decision"] == "promote" or not self.champion_record.get(
+                "timed_on_fresh_starts"
+            ):
+                timing, reset = self._time_champion(environment, reset, stop_requested)
+                finished = sum(1 for lap in timing if lap.finished)
+                self.champion_record = {
+                    **self.champion_record,
+                    "time_ms": _mean([lap.score_ms for lap in timing]),
+                    "timed_on_fresh_starts": True,
+                    "timing_finished": finished,
+                    "timing_laps": len(timing),
+                    "timing_spread_ms": _standard_error([lap.score_ms for lap in timing]),
+                    "finished_all": finished == len(timing),
+                }
+                evidence["timing_ms"] = [lap.finish_time_ms for lap in timing]
+        # Otherwise a champion's time is its average over the first block's starts, the set
+        # every test (and every league member) measures, whatever the re-test added.
+        elif evidence["decision"] == "promote":
             self.champion_record = {
                 **self.champion_record,
                 "time_ms": _mean([lap.score_ms for lap in first_candidate]),
+                "finished_all": all(lap.finished for lap in first_candidate),
             }
         elif all(lap.finished for lap in first_champion):
             self.champion_record = {
                 **self.champion_record,
                 "time_ms": _mean([lap.score_ms for lap in first_champion]),
+                "finished_all": True,
             }
         self.log(
             f"Test result: candidate {candidate_mean / 1000:.3f}s vs champion "
@@ -2512,17 +2604,73 @@ class ForeverTrainer:
         delta = candidate_mean - champion_mean
         candidate_all_finished = all(lap.finished for lap in candidate)
         champion_all_finished = all(lap.finished for lap in champion)
+        # A champion that cannot finish every lap is beaten by one that finishes more of
+        # them: before 2026-12-04 the first champion had to finish every lap even when the
+        # one it replaced finished none, and on a 10-lap map an IQN driver that finished 15
+        # of 16 was never promoted (85 tests), so the hand-over threw it away.
+        finishes_more = not champion_all_finished and sum(
+            1 for lap in candidate if lap.finished
+        ) > sum(1 for lap in champion if lap.finished)
         if confirmation:
-            if candidate_all_finished and delta <= -self.settings.promote_margin_ms:
+            if finishes_more and delta < 0:
+                return "promote"
+            if candidate_all_finished and delta <= -self._promote_margin(candidate, champion):
                 return "promote"
             return "keep"
-        if candidate_all_finished and delta < 0:
+        if (candidate_all_finished or finishes_more) and delta < 0:
             return "confirm"
         if delta > self.settings.rollback_margin_ms or (
             champion_all_finished and not candidate_all_finished
         ):
             return "rollback"
         return "keep"
+
+    def _promote_margin(self, candidate: list[LapResult], champion: list[LapResult]) -> float:
+        """How much faster a candidate must be over the whole re-test to be promoted: the
+        fixed margin, plus ``promote_noise_factor`` standard errors of the start-by-start
+        difference. On a 7-minute race one start's difference swings by about 6.5 s, so a
+        10 ms lead over 16 starts is luck about one time in three; on a 15-second map the
+        spread is tens of milliseconds and the margin hardly changes."""
+
+        margin = float(self.settings.promote_margin_ms)
+        factor = float(self.settings.promote_noise_factor)
+        differences = [a.score_ms - b.score_ms for a, b in zip(candidate, champion, strict=False)]
+        if factor <= 0 or len(differences) < 2:
+            return margin
+        mean = sum(differences) / len(differences)
+        spread = math.sqrt(sum((d - mean) ** 2 for d in differences) / (len(differences) - 1))
+        return max(margin, factor * spread / math.sqrt(len(differences)))
+
+    def _time_champion(
+        self,
+        environment: LiveEnvironment,
+        reset: ResetResult,
+        stop_requested: Callable[[], bool],
+    ) -> tuple[list[LapResult], ResetResult]:
+        """The champion's laps on the timing starts: the ``champion_timing_laps`` starts that
+        follow a test's two blocks, which no test ever chooses a driver on. Each is driven
+        once and remembered with the champion's other laps."""
+
+        driver = _ActorDriver(self._champion_actor)
+        first = 2 * self.settings.eval_laps_per_side
+        laps: list[LapResult] = []
+        for index in range(self.settings.champion_timing_laps):
+            variant = first + index
+            lap = self._champion_laps.get(variant)
+            if lap is None:
+                lap, reset = self._drive_lap(
+                    environment, reset, driver, "champion", stop_requested, variant=variant
+                )
+                self._champion_laps[variant] = lap
+            laps.append(lap)
+        finished = [lap for lap in laps if lap.finished]
+        shown = (
+            f"{_mean([lap.score_ms for lap in laps]) / 1000:.3f}s"
+            if len(finished) == len(laps)
+            else f"{len(finished)} of {len(laps)} finished"
+        )
+        self.log(f"  [timing] champion on {len(laps)} fresh starts: {shown}")
+        return laps, reset
 
     def _promote(self, evidence: dict[str, Any]) -> None:
         actor_state = self.learner.actor_state_cpu()
@@ -2601,6 +2749,9 @@ class ForeverTrainer:
                 # The champion's own lap from the real start goes beside it, if this car
                 # kept one of exactly these weights (``write_champion_lap``).
                 lap_from=self.root,
+                # A champion that does not finish every lap is still the best so far, but
+                # the shared learner keeps exploring until one does (``follow_champion``).
+                details=_board_details(self.champion_record),
             ):
                 self.log(
                     f"League: this champion ({own / 1000:.3f}s) is the fastest so far"
@@ -2610,8 +2761,6 @@ class ForeverTrainer:
             return
         if record is None or best is None or record.get("member") == league.member:
             return
-        if self.remote is not None:
-            return  # every car already drives the one shared learner's driver
         # A champion that cannot finish every test lap yet is behind any that can.
         own_score = float(self.nonfinish_ms) if own is None else own
         if best > own_score - league.adopt_margin_ms:
@@ -2625,7 +2774,52 @@ class ForeverTrainer:
             or loaded_time > own_score - league.adopt_margin_ms
         ):
             return
+        if self.remote is not None:
+            # Every car already drives the one shared learner's driver: only the champion
+            # this tester compares it with changes. Before 2026-12-04 the two testers kept
+            # chains of their own, and one's champion 2.9 s faster over the same 16 starts
+            # stayed off the board.
+            self._adopt_champion(state, member=str(loaded.get("member")), record=loaded)
+            return
         self._adopt(state, member=str(loaded.get("member")), time_ms=float(loaded_time))
+
+    def _adopt_champion(
+        self, state: dict[str, Any], *, member: str, record: dict[str, Any]
+    ) -> None:
+        """With a shared learner: test against the league's fastest champion from now on.
+        The car's own driver stays the shared learner's."""
+
+        try:
+            self._champion_actor.load_state_dict(state["actor"], strict=True)
+        except (KeyError, RuntimeError) as exc:
+            self.log(f"League: the champion of {member} does not fit this car ({exc}).")
+            return
+        self.champion_state = copy.deepcopy(state)
+        self._champion_laps.clear()
+        self.counters.adoptions += 1
+        self.counters.stale_blocks = 0
+        time_ms = float(record["time_ms"])
+        self.champion_record = {
+            "origin": "adopted",
+            "from_member": member,
+            "time_ms": time_ms,
+            "promoted_at_utc": _now_utc(),
+            "promoted_at_training_episode": self.counters.training_episodes,
+            "evidence": None,
+            # Timed on the board the way this car times its own (the same protocol).
+            "timed_on_fresh_starts": self.settings.champion_timing_laps > 0,
+            "finished_all": bool(record.get("finished_all", True)),
+            **{
+                key: record[key]
+                for key in ("timing_laps", "timing_spread_ms")
+                if isinstance(record.get(key), (int, float))
+            },
+        }
+        self._save_champion_actor()
+        self.log(
+            f"League: testing against {member}'s champion ({time_ms / 1000:.3f}s) from now on, "
+            "the fastest so far"
+        )
 
     def _offer_record(
         self,

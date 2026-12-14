@@ -140,6 +140,8 @@ def evaluation_comparison_identity(
         # Preserve legacy observation identity content; source hashes still bind
         # the verified current implementation rather than reauthorizing history.
         observation.pop("acceleration_timebase", None)
+    if config.observation.race_inputs == "race_v1":
+        observation.pop("race_inputs", None)  # as before lap-relative inputs existed
     content: dict[str, Any] = {
         "schema_version": 1,
         "kind": "tmrl_deterministic_comparison_identity",

@@ -41,8 +41,16 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "tools"))
 
-# The league's tests use starts 0 to 15; comparisons begin after them.
-FIRST_HELD_OUT_START = 16
+# The league's tests use starts 0 to 15 and, since 2026-12-04, time each champion on starts
+# 16 to 31; comparisons begin after them.
+FIRST_HELD_OUT_START = 32
+# How many starts a comparison drives unless told: on short maps one start's difference
+# varies by tens of milliseconds and 100 starts see a few hundredths. On a long race it
+# varies by seconds (G - Sanded Scree, 10 laps: about 6.5 s), and 100 starts see only about
+# 1.3 s; 700 see about 0.5 s.
+SHORT_RACE_STARTS = 100
+LONG_RACE_STARTS = 700
+LONG_RACE_MS = 60_000.0
 
 
 def actor_state(path: Path) -> dict[str, Any]:
@@ -166,17 +174,60 @@ def describe(label: str, times: list[int], starts: int) -> str:
     )
 
 
+def default_starts(run: str) -> int:
+    """``LONG_RACE_STARTS`` where the run's league champion takes over ``LONG_RACE_MS``."""
+
+    try:
+        record = json.loads(
+            (PROJECT_ROOT / "runs" / "forever" / run / "league-best.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        time_ms = float(record["time_ms"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return SHORT_RACE_STARTS
+    return LONG_RACE_STARTS if time_ms > LONG_RACE_MS else SHORT_RACE_STARTS
+
+
+def finish_verdict(times: dict[str, dict[int, int | None]], starts: list[int]) -> str | None:
+    """The verdict when one driver finishes clearly more of the starts than the other: on
+    the starts only one of them finished, a sign test at two standard deviations. ``None``
+    when finishing does not tell them apart and their times should decide."""
+
+    only_a = sum(1 for s in starts if times["a"].get(s) is not None and times["b"].get(s) is None)
+    only_b = sum(1 for s in starts if times["b"].get(s) is not None and times["a"].get(s) is None)
+    split = only_a + only_b
+    if split < 3 or abs(only_a - only_b) < 2.0 * math.sqrt(split):
+        return None
+    better, worse = ("A", "B") if only_a > only_b else ("B", "A")
+    return (
+        f"{better} finishes more often: {max(only_a, only_b)} starts only it finished, "
+        f"{min(only_a, only_b)} only {worse} finished (times on the rest are not the question)"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--run", required=True, help="the run whose map and recipe to drive")
     parser.add_argument("--a", required=True, help="the first driver's file")
     parser.add_argument("--b", required=True, help="the second driver's file")
-    parser.add_argument("--starts", type=int, default=100, help="how many starts (default 100)")
+    parser.add_argument(
+        "--starts",
+        type=int,
+        default=None,
+        help=(
+            f"how many starts (default {SHORT_RACE_STARTS}; {LONG_RACE_STARTS} where the "
+            f"league's champion takes over {LONG_RACE_MS / 1000:.0f} s)"
+        ),
+    )
     parser.add_argument(
         "--first",
         type=int,
         default=FIRST_HELD_OUT_START,
-        help="the first start's number (default 16: the league's tests use 0 to 15)",
+        help=(
+            f"the first start's number (default {FIRST_HELD_OUT_START}: the league's tests "
+            "and champion timing use the ones before it)"
+        ),
     )
     parser.add_argument("--workers", type=int, default=10, help="simulators to run at once")
     parser.add_argument(
@@ -198,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", default=None, help="also write every lap to this file")
     args = parser.parse_args(argv)
+    if args.starts is None:
+        args.starts = default_starts(args.run)
     if args.starts < 2 or args.first < 0 or args.workers < 1:
         raise SystemExit("--starts must be 2 or more; --first and --workers cannot be negative")
     for name in ("a", "b"):
@@ -237,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         if unfinished:
             print(f"      did not finish: {unfinished}")
     both = [s for s in starts if times["a"].get(s) is not None and times["b"].get(s) is not None]
+    # A driver that crashes out more often is not faster, whatever its finished laps say.
+    finishing = finish_verdict(times, starts)
     if len(both) >= 2:
         differences = [(times["b"][s] - times["a"][s]) / 1000 for s in both]  # type: ignore[operator]
         mean = statistics.fmean(differences)
@@ -263,7 +318,9 @@ def main(argv: list[str] | None = None) -> int:
             f"  one start's difference varies by {spread:.3f} s; the two drivers' times on the "
             f"same start go together by {together:.2f} (1 = fully)"
         )
-        print(f"  verdict: {verdict}")
+        print(f"  verdict: {finishing or verdict}")
+    elif finishing is not None:
+        print(f"  verdict: {finishing}")
     else:
         print("  too few starts finished by both drivers to compare them start by start")
     if args.json:

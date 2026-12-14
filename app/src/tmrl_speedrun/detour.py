@@ -346,3 +346,155 @@ def box_and_line(block: KillBlock, line: np.ndarray | None) -> dict[str, Any]:
         "points_inside": line_points_inside(block, line),
         "centre_to_line_m": round(float(gap), 1),
     }
+
+
+# ----------------------------------------------------------------------------------------
+# A box where the lap leaves the map's line (Hilly Descent, 2026-11-29: the AI's cut jump
+# went up to 29 m from the player's line; the player's box on it, 24 x 38 m in the middle of
+# the cut and sparing the line, took the league from 18.237 s to 18.030 s, past the
+# player's PB). The rule: on the ground, as far from the line as the stretch goes, the
+# largest box that the line misses with room to spare, lying along the lap. A review (same
+# day) proposed the earliest point after the turn-off instead; a box there is small, as the
+# line is near, and is passed by turning off a little later; the boxes that moved a driver
+# (City Hopping, Hilly Descent) were large ones.
+# ----------------------------------------------------------------------------------------
+
+DEPARTURE_OFF_M = 15.0  # a stretch this far from the line ...
+DEPARTURE_MIN_S = 0.5  # ... for this long is a way of the lap's own
+DEPARTURE_CLEARANCE_M = 2.0  # room between the box and the line, past the car's reach
+# (length, width) tried in turn, the largest first; length runs along the lap.
+DEPARTURE_SIZES_M = (
+    (15.0, 40.0),
+    (15.0, 32.0),
+    (15.0, 24.0),
+    (15.0, 16.0),
+    (10.5, 11.2),
+    (7.5, 8.0),
+)
+DEPARTURE_HEIGHT_M = 12.0
+# A car in the air falls: its height's second difference from row to row is -g dt^2.
+FALL_PER_ROW = -9.81 * PATH_STEP_S**2
+AIR_TOLERANCE = 0.008
+
+
+@dataclass(frozen=True, slots=True)
+class LineDeparture:
+    """A stretch of a lap away from the map's line (rows of the lap) and the box for it
+    (``None`` when no box fits off the line)."""
+
+    start: int
+    end: int
+    worst: int
+    worst_m: float
+    block: KillBlock | None
+
+    def describe(self, step_s: float = PATH_STEP_S) -> str:
+        return (
+            f"off the line {self.start * step_s:.1f}-{self.end * step_s:.1f} s, "
+            f"up to {self.worst_m:.0f} m"
+        )
+
+
+def line_distances(points: np.ndarray, line: np.ndarray) -> np.ndarray:
+    """Each point's distance from the line seen from above (the line's segments)."""
+
+    a, b = line[:-1][:, [0, 2]], line[1:][:, [0, 2]]
+    d = b - a
+    lengths = np.maximum((d * d).sum(axis=1), 1e-12)
+    out = np.empty(len(points))
+    for row, point in enumerate(points[:, [0, 2]]):
+        t = np.clip(((point - a) * d).sum(axis=1) / lengths, 0.0, 1.0)
+        out[row] = np.sqrt((((a + t[:, None] * d) - point) ** 2).sum(axis=1)).min()
+    return out
+
+
+def airborne(points: np.ndarray, row: int) -> bool:
+    """Whether the car is in the air at ``row``: its height falls as a thrown thing does
+    over the rows around it."""
+
+    if row < 3 or row + 3 >= len(points):
+        return False
+    y = points[row - 3 : row + 4, 1]
+    second = y[2:] - 2 * y[1:-1] + y[:-2]
+    return bool(np.all(np.abs(second - FALL_PER_ROW) < AIR_TOLERANCE))
+
+
+def box_at(
+    points: np.ndarray, row: int, *, name: str, length_m: float, width_m: float, height_m: float
+) -> KillBlock:
+    """A box centred on the lap at ``row``, lying along the way the lap goes there."""
+
+    ahead = points[min(row + 3, len(points) - 1)]
+    behind = points[max(row - 3, 0)]
+    heading = math.degrees(math.atan2(ahead[0] - behind[0], ahead[2] - behind[2])) % 360.0
+    centre = points[row]
+    return KillBlock(
+        name=name,
+        center=(round(float(centre[0]), 3), round(float(centre[1]), 3), round(float(centre[2]), 3)),
+        length_m=round(length_m, 3),
+        width_m=round(width_m, 3),
+        height_m=float(height_m),
+        heading_deg=round(heading, 2) % 360.0,
+    )
+
+
+def departure_box(
+    points: np.ndarray, line: np.ndarray, rows: Sequence[int], *, name: str
+) -> KillBlock | None:
+    """The box for a stretch away from the line: for each size (``DEPARTURE_SIZES_M``, the
+    largest first) the first of ``rows`` (the furthest from the line first) on the ground
+    where it fits. It fits when the lap drives into it and the line misses it by
+    ``DEPARTURE_CLEARANCE_M`` more than a car's reach."""
+
+    room = DEPARTURE_CLEARANCE_M
+    grounded = [row for row in rows if not airborne(points, row)]
+    for length, width in DEPARTURE_SIZES_M:
+        for row in grounded:
+            block = box_at(
+                points, row, name=name, length_m=length, width_m=width,
+                height_m=DEPARTURE_HEIGHT_M,
+            )  # fmt: skip
+            wider = KillBlock(
+                name=name, center=block.center, length_m=block.length_m + 2 * room,
+                width_m=block.width_m + 2 * room, height_m=block.height_m + 2 * room,
+                heading_deg=block.heading_deg,
+            )  # fmt: skip
+            if path_enters(block, points) and not path_enters(wider, line):
+                return block
+    return None
+
+
+def line_departures(
+    points: np.ndarray,
+    line: np.ndarray | None,
+    *,
+    name: str = "Detour block",
+    off_m: float = DEPARTURE_OFF_M,
+    min_s: float = DEPARTURE_MIN_S,
+) -> list[LineDeparture]:
+    """The stretches where the lap goes its own way, more than ``off_m`` from the line for
+    ``min_s`` or longer, each with the box that would close it and spare the line
+    (``departure_box``)."""
+
+    if line is None or len(line) < 2:
+        raise DetourError("the track has no reward line to compare the lap with")
+    distances = line_distances(points, line)
+    found: list[LineDeparture] = []
+    start: int | None = None
+    for row, distance in enumerate([*distances.tolist(), 0.0]):
+        if distance > off_m and start is None:
+            start = row
+        elif distance <= off_m and start is not None:
+            end = row - 1
+            if (end - start + 1) * PATH_STEP_S >= min_s:
+                # Furthest from the line first; among rows as far (to 0.1 m), the middle of
+                # the stretch first: at its ends the lap still turns, and a box lies crooked.
+                rows = sorted(
+                    range(start, end + 1),
+                    key=lambda at: (-round(float(distances[at]), 1), abs(2 * at - start - end)),
+                )
+                worst = rows[0]
+                block = departure_box(points, line, rows, name=name)
+                found.append(LineDeparture(start, end, worst, float(distances[worst]), block))
+            start = None
+    return found

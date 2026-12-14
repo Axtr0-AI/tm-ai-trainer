@@ -10,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from tmrl_speedrun.config import ObservationConfig
+from tmrl_speedrun.lap_inputs import LapLayout, lap_layout
 from tmrl_speedrun.progress import Centerline, Projection
 from tmrl_speedrun.types import Action, RacePhase, TelemetryFrame
 
@@ -46,6 +47,10 @@ class ObservationBuilder:
         self._previous_receive_ns: int | None = None
         self._previous_race_frame: TelemetryFrame | None = None
         self._base_names = self._make_base_names()
+        # Where the laps end, for lap-relative race inputs (lap_v1); found once per line.
+        self._laps: LapLayout | None = (
+            lap_layout(centerline) if config.race_inputs == "lap_v1" else None
+        )
         names: list[str] = []
         for age in reversed(range(config.history_length)):
             prefix = "now" if age == 0 else f"t-{age}"
@@ -228,11 +233,16 @@ class ObservationBuilder:
                 float(frame.is_in_air),
                 float(frame.is_in_water),
             ]
+        lap_values = (
+            None
+            if self._laps is None
+            else self._laps.inputs(projection.arc_length_m, frame.checkpoint_count)
+        )
         if self.config.include_progress:
             tangent_local = basis @ np.asarray(projection.tangent)
             values += [
-                projection.progress_fraction,
-                1.0 - projection.progress_fraction,
+                projection.progress_fraction if lap_values is None else lap_values[0],
+                1.0 - projection.progress_fraction if lap_values is None else lap_values[1],
                 projection.signed_lateral_m / 20.0,
                 projection.vertical_offset_m / 10.0,
                 *tangent_local,
@@ -242,7 +252,18 @@ class ObservationBuilder:
                 point, _, _ = self.centerline.sample(projection.arc_length_m + distance)
                 local_delta = basis @ (point - position)
                 values += [*(local_delta / max(distance, 1.0))]
-        if self.config.include_race:
+        if self.config.include_race and lap_values is not None:
+            # Lap-relative (lap_v1): checkpoints this lap and a last-lap flag. The race
+            # clock stays: moving obstacles go by it.
+            values += [
+                frame.race_time_ms / 120000.0,
+                lap_values[2],
+                lap_values[3],
+                frame.respawns / 10.0,
+                float(frame.finished),
+                float(frame.is_in_offzone),
+            ]
+        elif self.config.include_race:
             values += [
                 frame.race_time_ms / 120000.0,
                 frame.checkpoint_count / max(1, self.centerline.checkpoint_count),

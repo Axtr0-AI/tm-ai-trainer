@@ -117,7 +117,13 @@ def test_duration_and_seconds_formatting() -> None:
     assert panel.duration(None) == "-"
     assert panel.duration(59) == "0 min"
     assert panel.duration(4_320) == "1 h 12 m"
-    assert panel.seconds(53.1254, 3) == "53.125 s"
+    # Lap times as Trackmania writes them.
+    assert panel.seconds(53.1254, 3) == "0:53.125"
+    assert panel.seconds(494.0126, 3) == "8:14.013"
+    assert panel.seconds(513.054) == "8:33.05"
+    assert panel.seconds(59.9996, 3) == "1:00.000"
+    assert panel.seconds(3723.4567, 3) == "1:02:03.457"
+    assert panel.seconds(None) == "-"
 
 
 def test_v2_config_changes_only_gamma_and_the_tether() -> None:
@@ -445,6 +451,78 @@ def test_an_unfinished_champion_is_described_not_timed() -> None:
     )
 
 
+def _long_map_league(root: Path, *, car_score_ms: int | None) -> Path:
+    """A league on a long map: its status.json leaves out the non-finish score, its car's
+    says 990 s (or nothing), and its one test promoted a champion of 7:23.739."""
+
+    league = root / "long-1"
+    car = root / "long-1-m01"
+    league.mkdir()
+    car.mkdir()
+    status = {"champion_mean_ms": 443739.0, "league": {"members": [{"name": car.name}]}}
+    (league / "status.json").write_text(json.dumps(status), encoding="utf-8")
+    car_status = {} if car_score_ms is None else {"nonfinish_score_ms": car_score_ms}
+    (car / "status.json").write_text(json.dumps(car_status), encoding="utf-8")
+    test = {
+        "at_utc": "2026-12-04T06:27:27+00:00",
+        "event": "evaluation",
+        "decision": "promote",
+        "training_episode": 2597,
+        "candidate_ms": [441172, 446331, 440238, 444354, 440579, 437049, 444354, 455773],
+        "candidate_mean_ms": 443739.0,
+        "champion_ms": [None] * 8,
+        "champion_mean_ms": 990000.0,
+    }
+    (league / "events.jsonl").write_text(json.dumps(test) + "\n", encoding="utf-8")
+    return league
+
+
+def test_a_long_maps_champion_is_timed_with_its_cars_nonfinish_score(tmp_path: Path) -> None:
+    # 2026-12-04: on a ten-lap map the panel took the usual 120 s for a lap that does not
+    # finish, so a 7:23.739 champion read as unfinished ("no champion test yet").
+    monitor = panel.read_run_monitor(_long_map_league(tmp_path, car_score_ms=990000))
+    assert monitor.status["nonfinish_score_ms"] == 990000
+    assert monitor.latest_champion_mean_s() == pytest.approx(443.739)
+    assert monitor.latest_champion_finishes() == (8, 8)
+
+
+def test_a_long_maps_finished_lap_is_a_lap_on_the_maps_page(tmp_path: Path) -> None:
+    # 2026-12-04: the Maps page read the league's status alone, took 120 s for a lap that
+    # does not finish, and showed G - Sanded Scree's furthest run "(did not finish)" over a
+    # league's 6:59.567 finish.
+    from tmrl_speedrun import panel_records
+
+    runs = tmp_path / "runs" / "forever"
+    runs.mkdir(parents=True)
+    league = _long_map_league(runs, car_score_ms=990000)
+    (league / "best-lap.json").write_text(json.dumps({"finish_ms": 459853}), encoding="utf-8")
+    (league / "best-lap-inputs.txt").write_text("0 accel 1\n", encoding="utf-8")
+
+    record = panel_records.read_run_record(league)
+    assert record is not None and record.nonfinish_ms == 990000
+    assert record.champion_s == pytest.approx(443.739)
+    assert record.best_lap_s is None  # the status counts no training finish here
+    laps = panel_records.lap_files(tmp_path, record)
+    assert [(lap.seconds, lap.source) for lap in laps] == [
+        (pytest.approx(459.853), panel_records.TRAINING_LAP_LABEL)
+    ]
+    assert panel_records.fastest_lap_from_start_s(league) == pytest.approx(459.853)
+    # A league whose own status says the score is read as it says.
+    status = json.loads((league / "status.json").read_text(encoding="utf-8"))
+    (league / "status.json").write_text(
+        json.dumps({**status, "nonfinish_score_ms": 120000}), encoding="utf-8"
+    )
+    assert panel_records.read_run_record(league).nonfinish_ms == 120000  # type: ignore[union-attr]
+
+
+def test_a_league_whose_cars_give_no_nonfinish_score_keeps_the_usual_one(
+    tmp_path: Path,
+) -> None:
+    monitor = panel.read_run_monitor(_long_map_league(tmp_path, car_score_ms=None))
+    assert "nonfinish_score_ms" not in monitor.status
+    assert monitor.latest_champion_mean_s() is None  # as before: 120 s, no time to show
+
+
 def test_the_panel_knows_when_a_league_is_fine_tuning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -645,10 +723,10 @@ def test_the_maps_page_names_a_furthest_run_for_what_it_is(tmp_path: Path) -> No
     inputs = tmp_path / "furthest-run-inputs.txt"
     inputs.write_text("# TICK inputs\n0 press up\n2.5 rel up\n", encoding="utf-8")
     furthest = LapFile(inputs, 31.25, "city-2", FURTHEST_RUN_LABEL, "63% of the lap, checkpoint 5")
-    lap = LapFile(inputs, 17.75, "city-1", "fastest training lap")
+    lap = LapFile(inputs, 17.75, "city-1", "fastest lap from the start")
     # Shown by how far it got, not by when it ended; a finished lap by its time.
     assert panel.lap_shown(furthest) == "63% of the lap, checkpoint 5"
-    assert panel.lap_shown(lap) == "17.750 s"
+    assert panel.lap_shown(lap) == "0:17.750"
     # Copying it says what was copied.
     copied: list[str] = []
     note = types.SimpleNamespace(text="", configure=lambda **kw: setattr(note, "text", kw["text"]))
@@ -663,4 +741,174 @@ def test_the_maps_page_names_a_furthest_run_for_what_it_is(tmp_path: Path) -> No
     assert copied == [inputs.read_text(encoding="utf-8")]
     assert note.text.startswith("Copied the furthest run (did not finish) on City (2 lines).")
     panel.ControlPanel.copy_lap_inputs(view, lap, "City")
-    assert note.text.startswith("Copied the 17.750 s lap on City (2 lines).")
+    assert note.text.startswith("Copied the 0:17.750 lap on City (2 lines).")
+
+
+# ---------------------------------------------------------------- the website link button
+
+
+def test_the_website_link_is_told_by_its_script() -> None:
+    helper = r"C:\Projects\Trackmania-RL\tools\panel_link.py"
+    assert panel.is_link_helper(
+        "python.exe", [r"C:\x\.venv\Scripts\python.exe", helper, "--site", "s"]
+    )
+    assert panel.is_link_helper("pythonw.exe", ["pythonw", helper])
+    assert panel.is_link_helper("python3", ["python3", "/home/a/trainer/tools/panel_link.py"])
+    assert not panel.is_link_helper("cmd.exe", ["cmd.exe", "/c", helper])
+    assert not panel.is_link_helper("python.exe", ["python", "tools/train_forever.py", "train"])
+    assert not panel.is_link_helper(
+        "python.exe", ["python", "-m", "pytest", "tests/test_panel_link.py"]
+    )
+
+
+def test_turning_the_website_link_on_opens_panel_link_in_a_console(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    started: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(panel.subprocess, "Popen", lambda argv, **kw: started.append((argv, kw)))
+    monkeypatch.setattr(panel.os, "name", "nt")
+    problem = panel.start_link_helper(tmp_path)
+    assert problem is not None and "PANEL_LINK.cmd" in problem and started == []
+    (tmp_path / "PANEL_LINK.cmd").write_text("@echo off\n", encoding="utf-8")
+    assert panel.start_link_helper(tmp_path) is None
+    [(argv, options)] = started
+    assert argv[0].lower().endswith("cmd.exe") and argv[1:] == ["/d", "/c", r".\PANEL_LINK.cmd"]
+    assert options == {"cwd": tmp_path, "creationflags": panel.CREATE_NEW_CONSOLE}
+
+
+def _link_view(pids: list[int] | None) -> Any:
+    import types
+
+    logged: list[tuple[str, bool]] = []
+    button = types.SimpleNamespace(options={})
+    button.configure = lambda **kw: button.options.update(kw)
+    view = types.SimpleNamespace(
+        root=None, _link_pids=pids, _link_generation=0, _next_link_look=0.0, _link_shown="",
+        link_button=button, logged=logged,
+        _append_log=lambda text, error=False: logged.append((text, error)),
+    )  # fmt: skip
+    return view
+
+
+def test_the_link_button_turns_the_link_on_and_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(panel, "find_link_helpers", lambda: [])
+    opened: list[bool] = []
+    monkeypatch.setattr(panel, "start_link_helper", lambda: opened.append(True))
+    view = _link_view([])
+    panel.ControlPanel._show_link_state(view)
+    assert view.link_button.options["text"] == panel.LINK_OFF_TEXT
+    panel.ControlPanel.toggle_website_link(view)
+    assert opened == [True] and view._link_pids is None and view._link_generation == 1
+    assert view.logged[-1][0].startswith("Website link turned on") and not view.logged[-1][1]
+    panel.ControlPanel._show_link_state(view)
+    assert view.link_button.options["text"] == panel.LINK_STARTING_TEXT
+    view._link_pids = [7, 8]  # the next look found it
+    panel.ControlPanel._show_link_state(view)
+    assert view.link_button.options == {"text": panel.LINK_ON_TEXT, "fg": panel.GOOD}
+
+
+def test_the_link_button_says_why_the_link_did_not_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(panel, "find_link_helpers", lambda: [])
+    monkeypatch.setattr(panel, "start_link_helper", lambda: "no terminal program was found")
+    view = _link_view(None)
+    panel.ControlPanel.toggle_website_link(view)
+    assert view._link_pids == [] and view.logged == [
+        ("The website link could not be turned on: no terminal program was found", True)
+    ]
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_the_link_button_turns_the_link_off_only_when_told(
+    monkeypatch: pytest.MonkeyPatch, answer: bool
+) -> None:
+    monkeypatch.setattr(panel, "find_link_helpers", lambda: [11, 12])
+    monkeypatch.setattr(panel.messagebox, "askyesno", lambda *a, **k: answer)
+    ended: list[list[int]] = []
+    monkeypatch.setattr(panel, "end_link_helpers", lambda pids: ended.append(list(pids)))
+    monkeypatch.setattr(panel, "start_link_helper", lambda: pytest.fail("must not start one"))
+    view = _link_view([11, 12])
+    panel.ControlPanel.toggle_website_link(view)
+    if answer:
+        assert ended == [[11, 12]] and view._link_pids == []
+        assert view.logged[-1][0].startswith("Website link turned off")
+    else:
+        assert ended == [] and view._link_pids == [11, 12] and view.logged == []
+
+
+def test_a_recorded_lap_gets_its_checkpoints_from_the_maps_triggers(tmp_path: Path) -> None:
+    import numpy as np
+
+    from tmrl_speedrun.lap_recorder import CheckpointBoxes
+    from tmrl_speedrun.tracks import TrackError
+
+    positions = np.array([(float(x), 5.0, 0.0) for x in range(0, 301)])
+    map_file = tmp_path / "Hill.Map.Gbx"
+    said: list[str] = []
+    across = [CheckpointBoxes(np.array([[99.0, 0.0, -8.0]]), np.array([[101.0, 10.0, 8.0]]))]
+    counts = panel.recorded_lap_checkpoints(map_file, positions, said.append, lambda _m: across)
+    assert counts[0] == 0 and counts[-1] == 1 and "1 checkpoint" in said[-1]
+    # Not on the lap's path, unreadable, or none on the map: no marks (the line as before).
+    beside = [CheckpointBoxes(np.array([[99.0, 0.0, 20.0]]), np.array([[101.0, 10.0, 30.0]]))]
+    unmarked = panel.recorded_lap_checkpoints(map_file, positions, said.append, lambda _m: beside)
+    assert not unmarked.any() and "no checkpoint marks" in said[-1]
+
+    def unreadable(_map: Path) -> Any:
+        raise TrackError("TICK could not open the map")
+
+    unread = panel.recorded_lap_checkpoints(map_file, positions, said.append, unreadable)
+    assert not unread.any() and "could not be read" in said[-1]
+    before = len(said)
+    assert not panel.recorded_lap_checkpoints(map_file, positions, said.append, lambda _m: []).any()
+    assert len(said) == before
+
+
+def _tick_view(up: bool | None) -> Any:
+    import types
+
+    logged: list[tuple[str, bool]] = []
+    button = types.SimpleNamespace(options={})
+    button.configure = lambda **kw: button.options.update(kw)
+    view = types.SimpleNamespace(
+        _tick_up=up, _tick_opened_at=None, _tick_shown="", _next_tick_look=0.0,
+        tick_button=button, logged=logged,
+        _append_log=lambda text, error=False: logged.append((text, error)),
+        _running=lambda: (True, "train", "big"), _headless=lambda: True,
+    )  # fmt: skip
+    view._show_tick_state = lambda: panel.ControlPanel._show_tick_state(view)
+    view._take_tick_state = lambda state: panel.ControlPanel._take_tick_state(view, state)
+    return view
+
+
+def test_the_tick_button_shows_whether_tick_answers_and_opens_it_when_it_does_not(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    opened: list[bool] = []
+    monkeypatch.setattr(
+        panel, "start_tick", lambda: opened.append(True) or tmp_path / "TICK TAS Tool.lnk"
+    )
+    view = _tick_view(True)
+    view._take_tick_state(True)
+    assert view.tick_button.options == {"text": panel.TICK_ON_TEXT, "fg": panel.GOOD}
+    panel.ControlPanel.open_tick(view)
+    assert opened == []  # it is running: nothing is opened
+
+    view._take_tick_state(False)  # TICK went away while a league ran
+    assert view.tick_button.options["text"] == panel.TICK_OFF_TEXT
+    assert view.logged[-1][1] and "waits for it" in view.logged[-1][0]
+    panel.ControlPanel.open_tick(view)
+    assert opened == [True]
+    assert view.tick_button.options["text"] == panel.TICK_STARTING_TEXT
+    view._take_tick_state(True)
+    assert view.tick_button.options["text"] == panel.TICK_ON_TEXT
+    assert view.logged[-1] == ("TICK answers again.", False)
+
+
+def test_a_headless_start_waits_while_tick_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    view = _tick_view(None)
+    monkeypatch.setattr(panel, "tick_answers", lambda: False)
+    assert panel.ControlPanel._tick_missing(view, "this run")
+    assert view.logged[-1][1] and view.logged[-1][0].startswith("Not started: TICK is not running")
+    monkeypatch.setattr(panel, "tick_answers", lambda: True)
+    assert not panel.ControlPanel._tick_missing(view, "this run")

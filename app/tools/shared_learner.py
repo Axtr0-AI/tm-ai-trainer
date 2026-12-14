@@ -284,6 +284,7 @@ def run_ppo_learner(args: argparse.Namespace, config: Any, root: Path, log: Cons
         explore_until_champion=args.explore,
         lean_update=args.lean_update,
         fast_update=args.fast_update,
+        graph_update=args.graph_update,
         network=args.network,
         replay_on_card=args.replay_on_card,
         critic_warmup_updates=args.critic_warmup,
@@ -372,6 +373,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--graph-update",
+        action="store_true",
+        help=(
+            "record the fast update on the graphics card once and replay it (CUDA/HIP "
+            "graphs): the processor stops waiting for the card each update; the same "
+            "learning to rounding (tools/check_graph_learner.py)"
+        ),
+    )
+    parser.add_argument(
         "--lean-update",
         action="store_true",
         help=(
@@ -443,6 +453,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.threads > 0:
         torch.set_num_threads(args.threads)
+    # The driver's Normal distributions check their arguments when made (scale > 0, ...),
+    # and on the graphics card each check waits for the card: several waits an update
+    # (review of 2026-12-04, item 13). The arguments come from the networks, never from
+    # outside, and the checks only ever raise: without them the update is the same.
+    torch.distributions.Distribution.set_default_validate_args(False)
     from tmrl_speedrun.config import load_config
     from tmrl_speedrun.safe_load import load_state
     from tmrl_speedrun.shared_learner import (
@@ -523,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
             explore_until_champion=args.explore,
             lean_update=args.lean_update,
             fast_update=args.fast_update,
+            graph_update=args.graph_update,
             network=args.network,
             replay_on_card=args.replay_on_card,
             critic_warmup_updates=args.critic_warmup,
@@ -628,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{learner.learner.epsilon:.3g}."
                 + (
                     " The lean and fast update options are QR-SAC's and do nothing here."
-                    if args.lean_update or args.fast_update
+                    if args.lean_update or args.fast_update or args.graph_update
                     else ""
                 )
                 + (
@@ -657,7 +673,7 @@ def main(argv: list[str] | None = None) -> int:
                 "(critics). The driver is QR-SAC's, so the cars drive it as they always do."
                 + (
                     " The lean and fast update options are QR-SAC's and do nothing here."
-                    if args.lean_update or args.fast_update
+                    if args.lean_update or args.fast_update or args.graph_update
                     else ""
                 )
             )

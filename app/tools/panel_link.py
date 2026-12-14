@@ -74,6 +74,7 @@ from tmrl_speedrun.panel_records import (  # noqa: E402
     IMPROVING_WITHIN_MIN,
     STUCK_AFTER_MIN,
     ago_words,
+    fastest_lap_from_start_s,
     furthest_tile,
     map_records,
     read_furthest_record,
@@ -190,11 +191,32 @@ def other_copy_words(process: Any) -> str:
     (the panel's TrainerProcess). Unlike the panel's own words, the folder it runs from is
     not named: this PC's folders are not for the website."""
 
-    doing = "training" if process.kind == "train" else "playing the champion of"
+    doing = {"train": "training", "brute": "brute forcing a lap of"}.get(
+        process.kind, "playing the champion of"
+    )
     return (
         f"another copy of the trainer on this PC (another folder) is {doing} run "
         f"'{process.run}'; it is not this folder's, so stop it from that copy"
     )
+
+
+def handover_step_words(run: str, shown: str) -> str:
+    """The words before the state's detail while IQN + SAC shows one of its first steps
+    (``shown`` is ``<run>-sac`` or ``<run>-iqn``); empty for any other run."""
+
+    if shown == run:
+        return ""
+    if shown.endswith("-sac"):
+        return "SAC step (1 of 4) · "
+    try:
+        from handover import COPY, IQN, read_state, step_record
+
+        state = read_state(run)
+        if step_record(state, IQN)["done"] and not step_record(state, COPY)["done"]:
+            return "copying IQN's driving (3 of 4) · "
+    except Exception:  # a record that cannot be read must not break the link
+        pass
+    return "IQN step (2 of 4) · "
 
 
 class PanelSource:
@@ -264,18 +286,27 @@ class PanelSource:
         panel = self.panel
         now_s = time.time() if now_s is None else now_s
         settings = self.settings()
-        run, root = settings.run_name, panel.RUNS_ROOT / settings.run_name
+        run = settings.run_name
+        # While IQN + SAC runs a step before its last, the step's league is what is shown
+        # (the run's own folder is empty until then), as on the panel; Start and Stop still
+        # act on the run as a whole.
+        shown = self.shown_run(run)
+        root = panel.RUNS_ROOT / shown
         status = read_json(root / panel.STATUS_FILE)
         counters = status.get("counters") if isinstance(status.get("counters"), dict) else {}
         league = status.get("league") if isinstance(status.get("league"), dict) else {}
         session = status.get("session") if isinstance(status.get("session"), dict) else {}
         (running, kind, running_run), others = self.look()
         live = running and running_run == run and kind == "train"
-        cars = panel.league_size(run)
+        cars = panel.league_size(shown)
+        step = handover_step_words(run, shown)
         tuning = panel.fine_tuning_state(run, panel.parse_utc(status.get("updated_at_utc"))) or {}
         note = str(status.get("note", ""))
         error = (not running and self.child_failed) or note.startswith("error")
-        if running and running_run != run:
+        if running and kind == "brute":
+            # A brute force of a map's best lap (the panel's Brute force), not the AI.
+            state = ("Brute forcing", panel.brute_status_words(), "good")
+        elif running and running_run != run:
             what = "training" if kind == "train" else "playing its champion"
             state = ("Busy", f"'{running_run}' is {what}", "warning")
         elif running and kind == "play":
@@ -284,18 +315,21 @@ class PanelSource:
             state = ("Fine-tuning", str(tuning.get("step") or "the champion").split(":")[0], "good")
         elif live and note == "stopping":
             state = ("Stopping", "saving", "warning")
+        elif live and step.startswith("copying"):
+            # The copy drives no league of its own: the IQN step's league is shown meanwhile.
+            state = ("Training", step.removesuffix(" · "), "good")
         elif live and cars:
             driving = league.get("running_members")
             state = (
-                ("Training", f"{driving} of {cars} cars", "good")
+                ("Training", f"{step}{driving} of {cars} cars", "good")
                 if status.get("running") is True and driving
-                else ("Preparing", f"starting {cars} cars", "warning")
+                else ("Preparing", f"{step}starting {cars} cars", "warning")
             )
         elif live:
-            state = ("Training", "learning", "good")
+            state = ("Training", f"{step}learning" if step else "learning", "good")
         elif others:
             # As the panel shows it: Start and Play wait for it, and Stop does not reach it.
-            doing = "training" if others[0].kind == "train" else "playing"
+            doing = {"train": "training", "brute": "brute forcing"}.get(others[0].kind, "playing")
             state = ("Busy", f"another copy is {doing}", "warning")
         elif error:
             state = ("Error", "see the log on the PC", "error")
@@ -344,7 +378,7 @@ class PanelSource:
             else session.get("elapsed_s")
         )
         session_laps = int(session.get("training_laps") or 0)
-        config_name, _origin = panel.run_config(run, panel.new_run_config_name(settings))
+        config_name, _origin = panel.run_config(shown, panel.new_run_config_name(settings))
         recipe = config_name.removeprefix("tmrl-train-qrsac-forever-").removesuffix(".toml")
         # Short values: the site shows each fact in a narrow column.
         facts = (
@@ -363,6 +397,10 @@ class PanelSource:
         rate = status.get("training_finish_rate")
         recent = lap_seconds(status.get("recent_training_mean_ms"), nonfinish)
         best_lap = lap_seconds(counters.get("best_training_finish_ms"), nonfinish)
+        # With a champion test's lap or the champion's own lap from the start, as the panel.
+        kept = fastest_lap_from_start_s(root)
+        if kept is not None and (best_lap is None or kept < best_lap):
+            best_lap = kept
         replay = int(status.get("replay_rows") or 0)
         speed = league.get("combined_speed") if live else None
         # Before the first finish: the furthest any car got, as on the panel's tile.
@@ -376,7 +414,7 @@ class PanelSource:
              f"{rate:.0%} finished" if isinstance(rate, (int, float)) else ""),
             ("Recent average", "-" if recent is None else f"{recent:.2f} s",
              "recent laps, with exploration"),
-            ("Best training lap", *best_tile),
+            ("Fastest lap", *best_tile),
             ("Training speed", f"{speed:.0f}x" if isinstance(speed, (int, float)) else "-",
              "against real time" + (f"  ·  {cars} cars" if cars else "")),
             ("Champion tests", f"{count('eval_blocks'):,}",
@@ -395,12 +433,19 @@ class PanelSource:
             facts=facts,
             tiles=tiles,
         )
+        # The league shown: when IQN + SAC moves to its next step, the watch starts afresh
+        # instead of reading the new step's first champion as a change.
         seen = {
-            "run": run, "map_name": run_facts.map_name, "champion_s": champion, "best_s": best,
+            "run": shown, "map_name": run_facts.map_name, "champion_s": champion, "best_s": best,
             "training": live, "stuck": stuck, "error": error,
             "stop_reason": str(session.get("stop_reason") or "") if not live else "",
         }  # fmt: skip
         return run_facts, seen
+
+    def shown_run(self, run: str) -> str:
+        """The league whose files show ``run``: the step IQN + SAC is in, or the run."""
+
+        return self.panel.handover_step_to_show(run) or run
 
     def _champion_changed(self, root: Path) -> float | None:
         """When the run's champion last got faster, in seconds since 1970."""
@@ -435,7 +480,7 @@ class PanelSource:
 
         panel = self.panel
         settings = self.settings()
-        root = panel.RUNS_ROOT / settings.run_name
+        root = panel.RUNS_ROOT / self.shown_run(settings.run_name)
         history = self.history(root)
         lap = read_lap(root / panel.BEST_LAP_PATH_FILE)
         track = panel.find_track(settings.track)
@@ -673,7 +718,9 @@ class PanelSource:
         panel = self.panel
         (running, kind, run), others = self.look()
         if running:
-            doing = "training" if kind == "train" else "playing its champion"
+            doing = {"train": "training", "brute": "brute forcing"}.get(
+                kind or "", "playing its champion"
+            )
             return False, f"Not started: '{run}' is already {doing} on this PC."
         if others:
             # As in the panel: it shares this PC's processor, graphics card and TICK.
@@ -729,6 +776,15 @@ class PanelSource:
                 # Its stop file is in its own folder: one written here would not reach it.
                 return False, f"Not stopped: {other_copy_words(others[0])}."
             return False, "Nothing is running."
+        if _kind == "brute":
+            # The brute force has its own stop file, apart from the runs.
+            if self.dry_run:
+                return True, "Dry run: would stop the brute force."
+            panel.BRUTE_ROOT.mkdir(parents=True, exist_ok=True)
+            (panel.BRUTE_ROOT / panel.BRUTE_STOP_FILE).write_text(
+                datetime.now().isoformat() + "\n", encoding="utf-8"
+            )
+            return True, "Stop requested for the brute force: it saves its best and ends."
         root = panel.RUNS_ROOT / run
         if not (root / panel.RUN_FILE).is_file() and run != self.child_run:
             # A league of a test queue lives in another folder: a stop file here would not
@@ -747,7 +803,9 @@ class PanelSource:
         panel = self.panel
         (running, kind, run), others = self.look()
         if running:
-            doing = "training" if kind == "train" else "playing its champion"
+            doing = {"train": "training", "brute": "brute forcing"}.get(
+                kind or "", "playing its champion"
+            )
             return False, f"Not started: '{run}' is already {doing} on this PC."
         if others:
             # As in the panel: it may hold the game, and shares the PC with what would start.

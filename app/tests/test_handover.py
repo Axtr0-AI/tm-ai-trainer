@@ -398,6 +398,53 @@ def test_the_dashboard_follows_the_running_step_and_stop_acts_on_the_whole_run(
     assert "[step 3 copy] round 1".startswith(panel.HANDOVER_LINE_MARKS)
 
 
+def test_the_steps_of_a_run_started_outside_the_panel_are_followed_too(
+    panel: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import handover as plain  # the module the panel imports
+
+    monkeypatch.setattr(plain, "HANDOVER_ROOT", tmp_path / "handover")
+    monkeypatch.setattr(panel, "RUNS_ROOT", tmp_path)
+
+    def made(run: str) -> None:
+        (tmp_path / run).mkdir(exist_ok=True)
+        (tmp_path / run / panel.RUN_FILE).write_text("{}", encoding="utf-8")
+
+    show, whole = panel.outside_run_to_show, panel.whole_run_of
+    # Step 1, with the run itself chosen in the panel: its folder is empty, its step is shown.
+    state = {"run": "wk1", "steps": {"sac": {"minutes": 2.0, "done": False}}}
+    plain.write_state("wk1", state)
+    made("wk1-sac")
+    running = [(1, "train", "wk1"), (2, "train", "wk1-sac")]
+    assert show(running, "wk1") == "wk1-sac" and show(running, "mine") == "wk1-sac"
+    assert show(running, "wk1-sac") is None
+    # Stop on that view is for the whole run.
+    view = types.SimpleNamespace(child=None, external=running, run_name="wk1-sac")
+    assert panel.ControlPanel._running(view) == (True, "train", "wk1")
+    assert whole(running, "wk1") is None and whole([], "wk1-sac") is None
+    # Step 2, then the copy, which has no session of its own: the IQN league stays on screen.
+    state["steps"]["sac"]["done"] = True
+    plain.write_state("wk1", state)
+    made("wk1-iqn")
+    running = [(1, "train", "wk1"), (9, "train", "wk1-iqn")]
+    assert show(running, "wk1-sac") == "wk1-iqn"
+    state["steps"]["iqn"] = {"minutes": 30.0, "done": True}
+    plain.write_state("wk1", state)
+    assert show([(1, "train", "wk1")], "wk1-iqn") is None
+    assert whole([(1, "train", "wk1")], "wk1-iqn") == "wk1"
+    # The last step: the run itself, once its folder is made.
+    state["steps"]["copy"] = {"minutes": 9.0, "done": True}
+    state["steps"]["final"] = {"minutes": 0.0, "done": False, "started": True}
+    plain.write_state("wk1", state)
+    assert show([(1, "train", "wk1")], "wk1-iqn") is None
+    made("wk1")
+    assert show([(1, "train", "wk1")], "wk1-iqn") == "wk1"
+    assert show([(1, "train", "wk1")], "wk1") is None
+
+
 def test_a_league_steps_output_is_kept_in_a_file_not_passed_on(tmp_path: Path) -> None:
     said: list[str] = []
     kept = tmp_path / "out" / "wk1-sac.out"
@@ -408,3 +455,19 @@ def test_a_league_steps_output_is_kept_in_a_file_not_passed_on(tmp_path: Path) -
     )  # fmt: skip
     assert code == 0 and said == []
     assert kept.read_text(encoding="utf-8").splitlines() == ["one", "two"]
+
+
+def test_a_step_is_on_record_as_soon_as_it_begins(places: Path) -> None:
+    # The panel shows the league of the step under way from the record, so the record must
+    # name the step while it runs, not only after it.
+    seen: list[dict[str, Any]] = []
+
+    class Watching(FakeSteps):
+        def __call__(self, command: list[str], **how: Any) -> tuple[int, float, bool]:
+            if "train" in command:
+                seen.append(json.loads(handover.state_path(RUN).read_text(encoding="utf-8")))
+            return super().__call__(command, **how)
+
+    assert run_tool(places, Watching(places)) == 0
+    assert "sac" in seen[0]["steps"] and not seen[0]["steps"]["sac"]["done"]
+    assert seen[1]["steps"]["sac"]["done"] and "iqn" in seen[1]["steps"]

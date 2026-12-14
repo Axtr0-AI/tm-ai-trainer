@@ -26,7 +26,7 @@ the message on the screen is what the person who gave you this needs to see.
 | Windows 10 or 11, or Linux | Linux: Mint or Ubuntu, with TICK already running there. The steps differ a little: see "Linux (Mint, Ubuntu)" |
 | Trackmania 2020 | any edition, the free Starter one too: TICK needs the game installed. Also for the maps, and to watch the AI's laps |
 | Openplanet | **not needed** for training. Only the optional game plugins use it, and they need Club access (see "The optional game plugins") |
-| **TICK 3.0 or newer** | its simulator does all the driving. TICK is its own author's program and is **not included**: get it, for Windows or Linux, at <https://tmtas.exchange/tas-tools>, and start it once together with the game |
+| **TICK 3.0 or newer** (3.5 for Brute force and Auto TAS) | its simulator does all the driving. TICK is its own author's program and is **not included**: get it, for Windows or Linux, at <https://tmtas.exchange/tas-tools>, and start it once together with the game |
 | Python | nothing to install: the setup fetches its own copy into this folder |
 | Processor | each car uses one thread. 8 threads gives 4 cars, 16 threads gives 10 |
 | Memory | 16 GB or more |
@@ -155,6 +155,17 @@ the message on the screen is what the person who gave you this needs to see.
      internet.
    - What goes to the site: this PC's training numbers, charts, map names, the fastest
      lap's path and the panel's settings. No files, and nothing else from your PC.
+   - The panel's footer has a **Turn on website link** button that opens that window for you.
+9. **A TAS from the AI's lap (optional).** While nothing trains, **Brute force** (top right)
+   searches the inputs of the map's fastest AI lap for a faster lap, and **Auto TAS** runs
+   every TAS step in turn from it (TICK's brute force, input searches, the AI's own driver
+   trying changes, following the AI's path), for up to 5 hours. **Stop** ends either and keeps
+   what was found. The result is a list of inputs, shown on the Maps page in its own column
+   and never used for training. Both need **TICK 3.5** and **tickgym 1.2** (a setup made
+   before December 2026: close the panel, then run
+   `.venv\Scripts\python.exe -m pip install -U tickgym` in this folder); with older ones,
+   Brute force uses the trainer's own slower search and Auto TAS does not start. **Send to
+   TICK** on the Maps page puts a lap into the inputs you have open in TICK for that map.
 
 ## The Settings tab
 

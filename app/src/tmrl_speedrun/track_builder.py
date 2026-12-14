@@ -92,6 +92,144 @@ TIMEOUT_FLOOR_S = 60.0
 MIN_FINAL_PROGRESS = 0.98
 
 
+# Checkpoint marks on a line made from the player's lap (``strict_checkpoints``). The progress
+# search lets a car with k checkpoints use line segments labelled up to k + 1 (and k - tol up
+# to k + 1 + tol), so with labels that only count the lap's checkpoints a car could go round
+# one checkpoint, or with the tolerance of 1 every other one, and still be paid to the end
+# (5 - Mania Plastic Park, 2026-11-30: cars went round 2 of 4 and never finished). A strict
+# line is labelled one higher (1 before the first checkpoint, j + 1 after checkpoint j),
+# each step this far past where the lap took the checkpoint, and its tolerance is 0: a car
+# that goes round any checkpoint is paid no further than just past it; one that takes a
+# checkpoint earlier than the lap did, or whose count comes a moment late, is still followed.
+CHECKPOINT_MARK_AFTER_M = 8.0
+MARKED_LINE_CHECKPOINT_TOLERANCE = 0
+# A recorded position this close to a checkpoint's trigger box counts as going through it
+# (the game's position packets are some metres apart at speed; segments between them are
+# tested too).
+CHECKPOINT_BOX_MARGIN_M = 1.0
+
+
+def _segment_meets_box(a: FloatArray, b: FloatArray, low: FloatArray, high: FloatArray) -> bool:
+    """Whether the straight move from ``a`` to ``b`` passes through the box (slab test)."""
+
+    direction = b - a
+    enter, leave = 0.0, 1.0
+    for axis in range(3):
+        if abs(direction[axis]) < 1e-12:
+            if a[axis] < low[axis] or a[axis] > high[axis]:
+                return False
+            continue
+        t1 = (low[axis] - a[axis]) / direction[axis]
+        t2 = (high[axis] - a[axis]) / direction[axis]
+        enter, leave = max(enter, min(t1, t2)), min(leave, max(t1, t2))
+        if enter > leave:
+            return False
+    return True
+
+
+def checkpoint_counts(
+    positions: Any, checkpoints: Sequence[Any], *, margin_m: float = CHECKPOINT_BOX_MARGIN_M
+) -> IntArray | None:
+    """How many of the map's checkpoints a recorded lap had gone through at each of its
+    positions, from the checkpoints' trigger boxes (``lap_recorder.read_checkpoints``):
+    each counts from the first move that passes through one of its boxes. ``None`` when the
+    lap did not go through every checkpoint (then its line can carry no marks)."""
+
+    points = np.asarray(positions, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2:
+        return None
+    entries: list[int] = []
+    for checkpoint in checkpoints:
+        lows = np.asarray(checkpoint.lows, dtype=np.float64) - margin_m
+        highs = np.asarray(checkpoint.highs, dtype=np.float64) + margin_m
+        entry = next(
+            (
+                index
+                for index in range(1, len(points))
+                if any(
+                    _segment_meets_box(points[index - 1], points[index], low, high)
+                    for low, high in zip(lows, highs, strict=True)
+                )
+            ),
+            None,
+        )
+        if entry is None:
+            return None
+        entries.append(entry)
+    counts = np.zeros(len(points), dtype=np.int64)
+    for entry in entries:
+        counts[entry:] += 1
+    return counts
+
+
+# The reward values a map added from a lap gets on top of its recipe's (review of
+# 2026-12-04, item 7): the rest of the line is paid at the finish, so that on a wide finish
+# the fastest laps are not ranked by where they crossed; and a step may be paid for up to
+# 25 m of the line, not 12, so that a cut across a tight loop is paid in full (Sanded
+# Scree's U-turn jumped 19.8 m in a step). Maps added before keep what they were made with.
+NEW_TRACK_REWARD: tuple[tuple[str, float], ...] = (
+    ("finish_rest_of_line", 1.0),
+    ("max_progress_delta_m", 25.0),
+)
+def whole_race_from_one_lap(
+    positions: Any,
+    *,
+    lap_end: int,
+    rejoin: int,
+    laps: int,
+    checkpoints: Sequence[Any] = (),
+) -> tuple[FloatArray, IntArray]:
+    """A multi-lap race's path and checkpoint counts from one recorded lap
+    (``lap_recorder.RecordedLap`` with ``race_laps`` above 1).
+
+    ``positions`` are lap 1 up to the lap line (``[: lap_end + 1]``), then lap 2 until the
+    car was back on lap 1's road at ``positions[rejoin]``. Every further lap is that way
+    from the line back onto lap 1's road, then lap 1 on from there to the line: the start
+    can lie off the lap line, and lap 2 leaves the line by another way than lap 1 left the
+    start.
+
+    The counts (from the checkpoints' trigger boxes, as ``checkpoint_counts``) go on from
+    lap to lap, and the lap line counts as one more: the simulator's
+    ``race.checkpoints_taken`` does so (G - Sanded Scree, 2026-12-03: 9 checkpoints, 10
+    after lap 1, 20 after lap 2). All zero, as for a lap with no marks, when no checkpoints
+    are given or a lap's way misses one."""
+
+    points = np.asarray(positions, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise TrackError("a lap needs one xyz position per sample")
+    if not 0 < lap_end < len(points) or not 0 <= rejoin <= lap_end:
+        raise TrackError("the lap's end and where lap 2 rejoined it must lie within the lap")
+    if laps < 2:
+        raise TrackError("a race of one lap is its lap; there is nothing to repeat")
+    first = points[: lap_end + 1]
+    loop = np.concatenate([points[lap_end + 1 :], first[rejoin:]])
+    first_counts = checkpoint_counts(first, checkpoints) if len(checkpoints) else None
+    loop_counts = checkpoint_counts(loop, checkpoints) if len(checkpoints) else None
+    path = np.concatenate([first] + [loop] * (laps - 1))
+    if first_counts is None or loop_counts is None:
+        return path, np.zeros(len(path), dtype=np.int64)
+    counts = [first_counts]
+    base = int(first_counts[-1])
+    for _lap in range(1, laps):
+        base += 1  # the lap line
+        counts.append(loop_counts + base)
+        base += int(loop_counts[-1])
+    return path, np.concatenate(counts)
+
+
+def marked_labels(
+    points: Any, labels: Any, *, after_m: float = CHECKPOINT_MARK_AFTER_M
+) -> IntArray:
+    """A strict line's labels from a lap's own ("how many checkpoints when it was here"):
+    one higher, each step moved ``after_m`` further along the line."""
+
+    points = np.asarray(points, dtype=np.float64)
+    labels = np.asarray(labels, dtype=np.int64)
+    along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))))
+    behind = np.searchsorted(along, along - after_m, side="right") - 1
+    return labels[np.clip(behind, 0, len(labels) - 1)] + 1
+
+
 @dataclass(frozen=True, slots=True)
 class LapTrace:
     """A replayed lap: the car's position and checkpoint count before and after every tick."""
@@ -594,6 +732,8 @@ def add_track(
         # These laps made a line without the finish until the code check of 2026-11-27
         # (item 7): one that made a track then still makes one.
         plain_end_if_unfollowed=True,
+        # The player's own lap (a TICK input file or a game replay): every checkpoint counts.
+        strict_checkpoints=True,
         log=log,
     )
 
@@ -614,6 +754,7 @@ def add_track_from_trace(
     finish_zone: FinishZone | None = None,
     fall_below_m: float | Literal["from_line"] | None = FALL_BELOW_FROM_LINE,
     plain_end_if_unfollowed: bool = False,
+    strict_checkpoints: bool = False,
     log: Callable[[str], None] = print,
 ) -> Track:
     """Create ``tracks/<id>`` from a finished lap's positions, however they were obtained.
@@ -631,7 +772,10 @@ def add_track_from_trace(
 
     A line that carries checkpoint numbers (the lap's own count, as a lap replayed in the
     simulator or a map scan has) gets ``NUMBERED_LINE_CHECKPOINT_TOLERANCE``, so that a car
-    that takes a checkpoint earlier than the lap did is still followed.
+    that takes a checkpoint earlier than the lap did is still followed. With
+    ``strict_checkpoints`` (a line from the player's own lap) it is marked instead so that
+    a car that goes round any checkpoint is not paid past it (``marked_labels``,
+    ``MARKED_LINE_CHECKPOINT_TOLERANCE``); such a car never gets a finish.
     """
 
     map_path = map_path.expanduser().resolve()
@@ -674,7 +818,12 @@ def add_track_from_trace(
             f"{float(np.linalg.norm(gate.centre - trace.positions[-1])):.1f} m from its middle."
         )
     numbered = int(labels.max(initial=0)) > 0
-    tolerance = NUMBERED_LINE_CHECKPOINT_TOLERANCE if numbered else None
+    strict = strict_checkpoints and numbered
+    tolerance = (
+        (MARKED_LINE_CHECKPOINT_TOLERANCE if strict else NUMBERED_LINE_CHECKPOINT_TOLERANCE)
+        if numbered
+        else None
+    )
     if tolerance is not None:
         # The lap is checked on its line the way its runs will measure it.
         progress = dataclasses.replace(progress, checkpoint_regression_tolerance=tolerance)
@@ -685,7 +834,7 @@ def add_track_from_trace(
         write_reward_line(
             line_path,
             points,
-            labels,
+            marked_labels(points, labels) if strict else labels,
             map_uid=trace.map_uid,
             map_sha256=map_sha256,
             spacing_m=LINE_SPACING_M,
@@ -739,6 +888,7 @@ def add_track_from_trace(
             source=source_kind,
             downloaded=downloaded,
             fall_below_m=fall_rule,
+            reward=NEW_TRACK_REWARD,
             checkpoint_regression_tolerance=tolerance,
         )
         write_track(tracks_root, track)
@@ -773,7 +923,13 @@ def add_track_from_trace(
             f"A car more than {track.fall_below_m:.0f} m under the line has left the route: "
             f"its race ends there{why}."
         )
-    if tolerance is not None:
+    if strict:
+        log(
+            "The line carries checkpoint numbers: a car that goes round a checkpoint is paid "
+            "no further than just past it, and one that takes a checkpoint earlier than the "
+            "lap did is still followed along it."
+        )
+    elif tolerance is not None:
         log(
             "The line carries checkpoint numbers, so a car that takes a checkpoint earlier "
             "than the lap did is still followed along it."

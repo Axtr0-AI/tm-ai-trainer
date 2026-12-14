@@ -263,18 +263,26 @@ class SimbaV2Networks:
 
 
 @cache
-def learner_class(network: str | None, *, lean: bool = False, fast: bool = False) -> Any:
+def learner_class(
+    network: str | None, *, lean: bool = False, fast: bool = False, graph: bool = False
+) -> Any:
     """The learner class that builds ``network``; ``lean`` picks the one that reads its
     checks back from the graphics card in groups (see ``lean_learner``), ``fast`` the one
-    that also groups the driver's guard and the metrics (see ``fast_learner``)."""
+    that also groups the driver's guard and the metrics (see ``fast_learner``), ``graph``
+    the one that records the fast update on the card once and replays it (see
+    ``graph_learner``; other networks than plain layers run the fast update there)."""
 
     from tmrl_speedrun.algorithms.sac import SACLearner
     from tmrl_speedrun.lean_learner import LeanSACLearner
 
-    if fast:
+    if graph:
+        from tmrl_speedrun.graph_learner import GraphSACLearner
+
+        base: Any = GraphSACLearner
+    elif fast:
         from tmrl_speedrun.fast_learner import FastSACLearner
 
-        base: Any = FastSACLearner
+        base = FastSACLearner
     else:
         base = LeanSACLearner if lean else SACLearner
     if check_network(network) is None:

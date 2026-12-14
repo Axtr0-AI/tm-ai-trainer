@@ -1,5 +1,22 @@
 # What's new
 
+## 0.6.3 (2026-12-13)
+- New "Brute force" button (top right, only while nothing trains): it searches the inputs of the map's fastest AI lap for a faster lap and keeps it as the map's own TAS time (Maps page). Never used for training. With tickgym 1.2 and TICK 3.5 it uses TICK's own brute force.
+- New "Auto TAS" button: every TAS step in turn from the AI's fastest lap (TICK's brute force, input searches, the AI's own driver trying changes, following the AI's path, a last brute force), up to 5 hours, each step ending sooner when it finds nothing more. Needs tickgym 1.2 and TICK 3.5.
+- "Send to TICK" on the Maps page puts a lap into the input collection open in TICK (needs tickgym 1.2 and TICK 3.5, and that map's inputs open in TICK).
+- To get tickgym 1.2 in a trainer set up before: close the panel, then in the trainer's folder run: .venv\Scripts\python.exe -m pip install -U tickgym (on Linux: .venv/bin/python -m pip install -U tickgym), and update TICK to 3.5.
+- Maps of several laps can be added from one driven lap: the line is repeated for every lap, and training races are the whole race. A fresh league on such a map gets lap-relative inputs (where the car is in its lap).
+- If TICK stops answering in the middle of training, the cars wait for it and carry on instead of the league ending. The panel shows whether TICK answers, can start it, and starts no headless run while it is off.
+- The champion is now timed on fresh starts, so the shown time is what it really drives (it may read a little slower than before). Long races (over 60 s) are not fine-tuned and training goes on, and the panel says so.
+- Lap times are written as Trackmania does (0:15.655), times over two minutes are counted right on the Maps page, and the panel no longer freezes when a long map gets a new fastest lap.
+- The Dashboard's "Fastest lap" counts every lap from the standard start (champion tests, the champion's own lap, the fine-tuned driver's lap), and Play champion drives the fine-tuned driver when it was timed faster.
+- The "Fastest lap from above" picture dashes the stretches where the lap leaves the map's line, and says when a kill block there may help.
+- Lines made from your lap mark every checkpoint, so the AI is no longer paid for going round one it skipped.
+- New runs can steer at full lock (before, the very last steering step was never used).
+- Practice from saved moments aims at the places where most time is lost, and a car that gets stuck practises from just before that spot.
+- The control panel has a "Turn on website link" button in its footer. While IQN + SAC runs its first steps, the website shows the step that is running, and the panel follows the steps of a run started outside it too.
+- The lap's speed chart no longer dips at the finish.
+
 ## 0.6.2 (2026-11-29)
 - The Maps page shows your real PB on each map, read from the game's PB replays (a map with none shows the time of the lap its reward line was made from, and says so), and it no longer flashes: it redraws only when something changed.
 - The Maps page also finds the AI's fastest laps from lap searches and from fine-tunes of test copies, and the fastest single lap counts a fine-tuned driver's lap.

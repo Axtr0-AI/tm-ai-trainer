@@ -14,6 +14,12 @@ against 100,000 live rows of the v3-steer16 replay (2026-11-12):
 - Steering: negative is left in both. The live game applies a rescaled 3 % stick dead zone
   and truncates to its 127 steering levels; ``live_gamepad_v1`` reproduces that (99.8 % of
   steady live rows match exactly), ``direct_v1`` rounds to the nearest level.
+  ``live_gamepad_v2`` is v1 with full lock reachable: the driver's steering comes out of a
+  tanh and almost never reaches 1.0 exactly, so under v1 level 127 was never driven (the
+  Sanded Scree champion steered at 126 on 9.5 % of its decisions, at 127 on none; review of
+  2026-12-04). Under v2 a steering of 0.995 or more is full lock, in the simulator and, in
+  live play, as a full stick (``FullLockSteering``). New runs take v2; a run keeps the
+  mapping it was made with.
 - Engine RPM is not in the physics state a gym publishes. It is rebuilt from gear and speed
   with a per-gear linear fit of the live feed. The v3 champion's steering moves by 0.005 on
   average and 1.1 % of its pedal choices change with the rebuilt value.
@@ -60,7 +66,12 @@ TICK_MS = 10
 STEER_LEVELS = 127
 LIVE_GAMEPAD_STEERING = "live_gamepad_v1"
 DIRECT_STEERING = "direct_v1"
-STEERING_MAPPINGS = (LIVE_GAMEPAD_STEERING, DIRECT_STEERING)
+FULL_LOCK_STEERING = "live_gamepad_v2"
+STEERING_MAPPINGS = (FULL_LOCK_STEERING, LIVE_GAMEPAD_STEERING, DIRECT_STEERING)
+# What a new run gets.
+DEFAULT_STEERING = FULL_LOCK_STEERING
+# Under live_gamepad_v2, a steering at least this far over is full lock.
+FULL_LOCK_FROM = 0.995
 LIVE_GAMEPAD_DEAD_ZONE = 0.03
 # gear: (rpm per m/s, rpm at standstill), fitted on the live feed. Gears outside the fit
 # use the nearest fitted gear.
@@ -266,7 +277,15 @@ def steer_level(steering: float, mapping: str) -> int:
     """The gym steering level (-127 full left to 127 full right) for a policy steering."""
 
     magnitude = min(1.0, abs(float(steering)))
-    if mapping == LIVE_GAMEPAD_STEERING:
+    if mapping == FULL_LOCK_STEERING:
+        if magnitude >= FULL_LOCK_FROM:
+            level = STEER_LEVELS
+        else:
+            magnitude = max(
+                0.0, (magnitude - LIVE_GAMEPAD_DEAD_ZONE) / (1.0 - LIVE_GAMEPAD_DEAD_ZONE)
+            )
+            level = math.floor(magnitude * STEER_LEVELS + 1e-9)
+    elif mapping == LIVE_GAMEPAD_STEERING:
         magnitude = max(0.0, (magnitude - LIVE_GAMEPAD_DEAD_ZONE) / (1.0 - LIVE_GAMEPAD_DEAD_ZONE))
         level = math.floor(magnitude * STEER_LEVELS + 1e-9)
     elif mapping == DIRECT_STEERING:
@@ -274,6 +293,25 @@ def steer_level(steering: float, mapping: str) -> int:
     else:
         raise ValueError(f"unknown steering mapping {mapping!r}")
     return -level if steering < 0 else level
+
+
+class FullLockSteering:
+    """A live game environment that drives a live_gamepad_v2 driver as the simulator does:
+    a steering of ``FULL_LOCK_FROM`` or more becomes a full stick (the game's level 127).
+    Everything else is the wrapped environment's."""
+
+    def __init__(self, environment: Any) -> None:
+        self._environment = environment
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._environment, name)
+
+    def step(self, requested: Action) -> Any:
+        if abs(requested.steering) >= FULL_LOCK_FROM:
+            requested = dataclasses.replace(
+                requested, steering=math.copysign(1.0, requested.steering)
+            )
+        return self._environment.step(requested)
 
 
 def estimate_engine_rpm(gear: int, speed_mps: float) -> float:
@@ -561,6 +599,8 @@ class TickGymEnvironment:
             )
             if block is not None:
                 result = self._entered_kill_block(result, block)
+        if result.reason == "finish" and self.config.reward.finish_rest_of_line > 0:
+            result = self._paid_to_the_end(result)
         if not (result.info.get("fell_below_route") or result.info.get("kill_block")):
             # The furthest along the line this race got (a car that fell under the line is
             # not credited with the stretch above it, nor one inside a kill block).
@@ -649,6 +689,23 @@ class TickGymEnvironment:
             truncated=False,
             reason="stuck",
             reward_components=components,
+        )
+
+    def _paid_to_the_end(self, result: EnvironmentStep) -> EnvironmentStep:
+        """A race that finished is paid for the rest of the line past where it crossed
+        (``reward.finish_rest_of_line``): every finished race is then paid the whole line,
+        and among them only the time counts, not where on a wide finish they crossed."""
+
+        reward = self.config.reward
+        rest = max(0.0, self.centerline.total_length_m - float(result.projection.max_arc_length_m))
+        if rest <= 0.0:
+            return result
+        components = dict(result.reward_components)
+        top_up = reward.finish_rest_of_line * reward.progress_per_m * rest
+        components["finish"] = float(components.get("finish", 0.0)) + top_up
+        result.info["finish_rest_of_line_m"] = rest
+        return dataclasses.replace(
+            result, reward=float(result.reward) + top_up, reward_components=components
         )
 
     def _entered_kill_block(self, result: EnvironmentStep, block: KillBlock) -> EnvironmentStep:

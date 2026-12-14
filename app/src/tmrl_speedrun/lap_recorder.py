@@ -8,6 +8,13 @@ kept. Speed and inputs are never stored. The lap becomes the map's reward line
 A lap counts when it was seen from its start, had no respawn or teleport, and ended at the
 finish. The game normally reports the finish itself; with TICK attached the race can go on
 past the line, so the finish trigger's shape (from a gym on the same map) is used as well.
+
+On a multi-lap map one lap is enough (the owner, 2026-12-03, on a ten-lap map: "i dont
+really want to drive the entire thing"): the recording ends at the first crossing of the lap
+line, or a little later where the start is not on the lap line. Lap 2 then leaves the line
+by another way than lap 1 left the start, so the recording goes on into lap 2 until the car
+is back on the road lap 1 took. The line repeats that loop for every further lap
+(``track_builder.whole_race_from_one_lap``).
 """
 
 from __future__ import annotations
@@ -39,6 +46,13 @@ FINISH_REACH_M = 2.5
 FINISH_CLEAR_M = 25.0
 # Further than this between two packets is a respawn or reset, not driving.
 MAX_STEP_M = 30.0
+# On a multi-lap map, past the lap line: the car is back on lap 1's road once it is this
+# close to where lap 1 went (in lap 1's first half), after driving this far past the line.
+REJOIN_M = 3.0
+REJOIN_AFTER_M = 5.0
+# ... and if it is not back on it this long after the line, the recording ends anyway and
+# the loop joins lap 1 where it comes nearest.
+REJOIN_GIVE_UP_MS = 60_000
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = 8477
 
@@ -235,6 +249,12 @@ def _point_segment_distance_sq(p: FloatArray, a: FloatArray, b: FloatArray) -> F
 class RecordedLap:
     positions: FloatArray  # (N, 3), one per telemetry packet
     time_ms: int
+    # How many laps the race has. 1: ``positions`` are the whole race. More: they are lap 1
+    # up to the lap line (``positions[: lap_end + 1]``) and then lap 2 until the car was back
+    # on lap 1's road, at ``positions[rejoin]`` (see ``track_builder.whole_race_from_one_lap``).
+    race_laps: int = 1
+    lap_end: int | None = None
+    rejoin: int | None = None
 
 
 class LapRecorder:
@@ -256,7 +276,19 @@ class LapRecorder:
         self._last_time: int | None = None
         self._race: tuple[int, int] | None = None
         self._respawns = 0
-        self._watch = None if finish is None else FinishWatch(finish)
+        # A multi-lap race ends only after its last lap; the recording ends at the first
+        # crossing of the lap line (and a little into lap 2), so the watch counts one.
+        self.race_laps = 1 if finish is None else max(1, int(finish.crossings))
+        one_lap = (
+            finish
+            if finish is None or self.race_laps == 1
+            else dataclasses.replace(finish, crossings=1)
+        )
+        self._watch = None if one_lap is None else FinishWatch(one_lap)
+        # Past the lap line: where lap 1 ended, its time, and how far the car went since.
+        self._lap_end: int | None = None
+        self._lap_time_ms = 0
+        self._past_line_m = 0.0
 
     @property
     def _crossings(self) -> int:
@@ -290,19 +322,64 @@ class LapRecorder:
             # the car back on the start line. That move is the restart itself, and a car
             # cannot drive this far in a lap's first moments: the lap begins where it lands.
             self._points = []
+        if self._lap_end is not None and self._points:
+            self._past_line_m += math.dist(position, self._points[-1])
         self._points.append(position)
+        if self._lap_end is not None and not frame.finished:
+            return self._into_lap_two(position, time_ms)
         self.status = "recording your lap"
         if not self._finished(frame, position):
             return None
         if time_ms < self.min_lap_ms or len(self._points) < 10:
             self._spoil("that was too short to be a lap; restart and try again")
             return None
+        if self.race_laps > 1 and not frame.finished:
+            # Lap 1 is done; the recording goes on until the car is back on lap 1's road.
+            self._lap_end = len(self._points) - 1
+            self._lap_time_ms = time_ms
+            self._past_line_m = 0.0
+            self.status = (
+                "lap 1 recorded: keep driving into lap 2 for a moment, until you are back on "
+                "the road you started on"
+            )
+            return None
         end_ms = int(frame.end_time_ms)
-        lap = RecordedLap(
-            positions=np.asarray(self._points, dtype=np.float64),
-            time_ms=end_ms if frame.finished and end_ms > 0 else time_ms,
+        # The race's own finish: whatever was recorded is the whole race.
+        return self._done(
+            RecordedLap(
+                positions=np.asarray(self._points, dtype=np.float64),
+                time_ms=end_ms if frame.finished and end_ms > 0 else time_ms,
+            )
         )
+
+    def _into_lap_two(
+        self, position: tuple[float, float, float], time_ms: int
+    ) -> RecordedLap | None:
+        """Past the lap line of a multi-lap race: the lap once the car is back on lap 1's road
+        (or has been away from it too long), else ``None``."""
+
+        assert self._lap_end is not None
+        # Only lap 1's first half: its end is the way to the lap line, which the car has
+        # just driven and which lap 2 drives again at its end.
+        first_half = np.asarray(self._points[: max(1, (self._lap_end + 1) // 2)])
+        distances = np.linalg.norm(first_half - np.asarray(position), axis=1)
+        nearest = int(np.argmin(distances))
+        back = self._past_line_m >= REJOIN_AFTER_M and float(distances[nearest]) <= REJOIN_M
+        if not back and time_ms - self._lap_time_ms < REJOIN_GIVE_UP_MS:
+            return None
+        return self._done(
+            RecordedLap(
+                positions=np.asarray(self._points, dtype=np.float64),
+                time_ms=self._lap_time_ms,
+                race_laps=self.race_laps,
+                lap_end=self._lap_end,
+                rejoin=nearest,
+            )
+        )
+
+    def _done(self, lap: RecordedLap) -> RecordedLap:
         self._usable = False
+        self._lap_end = None
         self.status = "lap recorded"
         return lap
 
@@ -310,6 +387,7 @@ class LapRecorder:
         self._points = []
         self._race = race
         self._respawns = int(frame.respawns)
+        self._lap_end = None
         if self._watch is not None:
             self._watch.restart()
         # Only a lap seen from its start gives the whole route.
@@ -319,6 +397,7 @@ class LapRecorder:
 
     def _spoil(self, why: str) -> None:
         self._usable = False
+        self._lap_end = None
         self.status = why
 
     def _finished(self, frame: Any, position: tuple[float, float, float]) -> bool:
@@ -362,6 +441,55 @@ def read_finish_zone(map_path: Path, *, client: Any | None = None) -> tuple[str,
     if not vertices:
         return uid, None
     return uid, FinishZone(np.concatenate(vertices), np.concatenate(triangles), crossings=laps)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointBoxes:
+    """One checkpoint of a map: a box round each of its triggers. Triggers linked into one
+    checkpoint can lie apart, and the space between them is not the checkpoint, so each
+    keeps its own box (as tools/map_line.py's targets)."""
+
+    lows: FloatArray  # (B, 3)
+    highs: FloatArray  # (B, 3)
+
+
+def read_checkpoints(map_path: Path, *, client: Any | None = None) -> list[CheckpointBoxes]:
+    """The map's checkpoints (not its finish), from a gym on the map, in no particular
+    order; empty when it has none. A lap that went through them gives their order."""
+
+    try:
+        import tickgym
+    except ImportError as exc:
+        raise TrackError("tickgym is not installed; run: pip install tickgym") from exc
+    try:
+        session = open_gym_map(client or tickgym.Client(), map_path)
+    except tickgym.TickError as exc:
+        raise TrackError(f"TICK could not open the map: {exc.message}") from exc
+    groups: dict[int, list[FloatArray]] = {}
+    try:
+        gym: Any = session.connect(tickgym.TelemetryGroup.RACE)
+        try:
+            for waypoint in gym.map.waypoints:
+                if waypoint.kind != tickgym.WaypointKind.CHECKPOINT:
+                    continue
+                vertices = np.asarray(waypoint.vertices, dtype=np.float64)
+                if vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices):
+                    continue
+                group = waypoint.group_id
+                # A checkpoint that is linked to no other is a group of its own.
+                key = int(group) if group is not None else -1 - int(waypoint.id)
+                groups.setdefault(key, []).append(vertices)
+        finally:
+            gym.close()
+    finally:
+        session.close()
+    return [
+        CheckpointBoxes(
+            np.stack([block.min(axis=0) for block in blocks]),
+            np.stack([block.max(axis=0) for block in blocks]),
+        )
+        for _key, blocks in sorted(groups.items())
+    ]
 
 
 class LiveLapCapture(threading.Thread):

@@ -217,7 +217,7 @@ def top_two_gap(q: Any) -> NDArray[np.float64]:
 
 def soft_modes(q: Any, targets: Targets, scale: float) -> NDArray[np.float32]:
     """The teacher's pedal choice as shares of the four modes instead of one mode (idea 8
-    of the owner's Codex chat, 2026-11-29): every action gets softmax((Q - max Q) / tau),
+    of a review, 2026-11-29): every action gets softmax((Q - max Q) / tau),
     tau being ``scale`` times the median gap between the two best values over these states,
     and the shares are added up by pedal mode. Where two pedal choices are worth nearly the
     same the student learns that they are, and a clear choice stays clear. Steering keeps

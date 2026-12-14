@@ -286,3 +286,58 @@ def test_a_tracks_line_is_read_and_a_missing_one_is_none(tmp_path: Path) -> None
     line = detour.track_line(tracks, "tmrl-train")
     assert line is not None and line.shape[1] == 3 and len(line) > 100
     assert detour.track_line(tracks, "no-such-track") is None
+
+
+def detour_lap(out_m: float = 30.0) -> tuple[np.ndarray, np.ndarray]:
+    """A line straight along +z, 400 m, and a 20 s lap at 20 m/s that follows it but swings
+    ``out_m`` to the side from 6 s to 9 s (a cut of its own), on flat ground."""
+
+    line = np.array([(0.0, 10.0, float(z)) for z in range(0, 401, 4)])
+    rows = []
+    for row in range(int(20 / detour.PATH_STEP_S) + 1):
+        t = row * detour.PATH_STEP_S
+        side = out_m * max(0.0, min(1.0, (t - 5.5) / 0.5, (9.5 - t) / 0.5))
+        rows.append((side, 10.0, 20.0 * t))
+    return np.asarray(rows), line
+
+
+def test_a_lap_away_from_the_line_gets_a_large_box_clear_of_the_line() -> None:
+    points, line = detour_lap()
+    (away,) = detour.line_departures(points, line)
+    assert away.worst_m == pytest.approx(30.0)
+    assert 5.5 < away.start * detour.PATH_STEP_S < 6.5 and 8.5 < away.end * detour.PATH_STEP_S < 9.5
+    block = away.block
+    assert block is not None
+    assert detour.path_enters(block, points)  # it ends the lap's own way ...
+    assert not detour.path_enters(block, line)  # ... and spares the line
+    # As large as fits: 30 m out the largest box (40 m wide) still ends 10 m from the line;
+    # 20 m out it would cover the line, and a narrower one is taken.
+    assert (block.length_m, block.width_m) == (15.0, 40.0)
+    nearer, _line = detour_lap(out_m=20.0)
+    (closer,) = detour.line_departures(nearer, line)
+    assert closer.block is not None and closer.block.width_m < 40.0
+    assert not detour.path_enters(closer.block, line)
+    assert block.heading_deg == pytest.approx(0.0, abs=0.5) or block.heading_deg == pytest.approx(
+        360.0, abs=0.5
+    )
+
+
+def test_a_lap_on_the_line_has_no_detour_and_a_short_swing_is_not_one() -> None:
+    points, line = detour_lap(out_m=8.0)
+    assert detour.line_departures(points, line) == []
+    with pytest.raises(detour.DetourError):
+        detour.line_departures(points, None)
+
+
+def test_no_box_is_placed_in_the_air() -> None:
+    points, line = detour_lap()
+    # The whole swing is a jump: heights fall as a thrown car's do.
+    flying = points.copy()
+    for row in range(len(flying)):
+        t = row * detour.PATH_STEP_S
+        if 5.0 <= t <= 10.0:
+            flying[row, 1] = 10.0 + 12.0 * (t - 5.0) - 0.5 * 9.81 * (t - 5.0) ** 2 + 10.0
+    assert detour.airborne(flying, int(7.5 / detour.PATH_STEP_S))
+    assert not detour.airborne(points, int(7.5 / detour.PATH_STEP_S))
+    (away,) = detour.line_departures(flying, line)
+    assert away.block is None

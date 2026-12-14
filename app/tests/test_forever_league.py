@@ -31,6 +31,7 @@ from tmrl_speedrun.tickgym_environment import (
     BEST_LAP_RECORD_FILE,
     COMPARE_CHECKPOINTS,
     COMPARE_SHARE,
+    DEFAULT_STEERING,
     FURTHEST_RUN_INPUTS_FILE,
     FURTHEST_RUN_PATH_FILE,
     FURTHEST_RUN_RECORD_FILE,
@@ -229,6 +230,25 @@ def _aggregator(tmp_path: Path, clock: list[float], lines: list[str]) -> Any:
     )
 
 
+def test_a_leagues_status_says_what_its_cars_score_a_lap_that_does_not_finish(
+    tmp_path: Path,
+) -> None:
+    # 2026-12-04: a league's status left it out, so the panel read a 7:39.853 finish on a
+    # ten-lap map as a lap that did not finish (over the usual 120 s).
+    clock, lines = [100.0], []
+    aggregator = _aggregator(tmp_path, clock, lines)
+    aggregator.start_session()
+    for car in ("lg-m01", "lg-m02"):
+        _member_status(tmp_path / car)
+        status_file = tmp_path / car / STATUS_FILE
+        car_status = json.loads(status_file.read_text(encoding="utf-8"))
+        status_file.write_text(json.dumps({**car_status, "nonfinish_score_ms": 990_000}))
+    aggregator.poll(active={"lg-m01", "lg-m02"})
+
+    status = json.loads((tmp_path / "lg" / STATUS_FILE).read_text(encoding="utf-8"))
+    assert status["nonfinish_score_ms"] == 990_000
+
+
 def test_aggregator_merges_laps_and_tests_into_one_run(tmp_path: Path) -> None:
     clock, lines = [100.0], []
     first, second = tmp_path / "lg-m01", tmp_path / "lg-m02"
@@ -262,6 +282,8 @@ def test_aggregator_merges_laps_and_tests_into_one_run(tmp_path: Path) -> None:
     assert status["league"]["running_members"] == 2
     assert [row["name"] for row in status["league"]["members"]] == ["lg-m01", "lg-m02"]
     assert status["eval_every_episodes"] == 10
+
+    assert "nonfinish_score_ms" not in status  # no car says: a league's status as before
 
     # The league's champion is whatever the members' board says. The first publication
     # only establishes the starting time.
@@ -1155,7 +1177,7 @@ def test_a_league_without_the_new_options_starts_its_cars_and_learner_as_before(
             "--laps-per-side", "3", "--promote-margin-ms", "100.0", "--rollback-after", "3",
             "--no-rollback", "--remote-learner", "--config", str(ROOT / recipe),
             "--backend", "tickgym", "--map", str(map_file.resolve()),
-            "--gym-steering", "live_gamepad_v1", "--gym-seed", "1", "--gym-no-sight",
+            "--gym-steering", DEFAULT_STEERING, "--gym-seed", "1", "--gym-no-sight",
             "--member-seed-offset", str(number), "--alpha-multiplier", "1.0", "--fresh",
         ]  # fmt: skip
 
@@ -1199,3 +1221,78 @@ def test_a_league_without_the_new_options_starts_its_cars_and_learner_as_before(
     assert SessionLimits.load(runs / "lgy" / SESSION_LIMITS_FILE).blocks_after_stall_minutes == 60
     shared = league.read_league_spec(runs / "lgy" / RUN_FILE).shared_learner
     assert shared is not None and (shared.noise_scouts, shared.noise_sizes) == (2, (0.01, 0.03))
+
+    # Practice with no detour scouts: every car that neither tests nor is a noise scout
+    # practises from saved moments, and none takes detours.
+    practising = league_commands(
+        "lgz", *gpu, "--league-members", "6", "--learner-practice",
+        "--learner-noise-scouts", "1", "--learner-noise-sizes", "0.01",
+    )  # fmt: skip
+    flags = {
+        command[command.index("--run-name") + 1]: [
+            word for word in command if word in ("--scout", "--scout-practice", "--noise-scout")
+        ]
+        for command in practising[:-1]
+    }
+    assert flags == {
+        "lgz-m01": [], "lgz-m02": [], "lgz-m03": ["--scout-practice"],
+        "lgz-m04": ["--scout-practice"], "lgz-m05": ["--scout-practice"],
+        "lgz-m06": ["--noise-scout"],
+    }  # fmt: skip
+
+
+def test_play_takes_a_fine_tuned_driver_only_of_this_champion_and_only_when_faster(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+
+    champion = {"w": torch.tensor([1.0, 2.0]), "b": torch.tensor([0.5])}
+    root = tmp_path / "runs" / "forever" / "hilly-1"
+    root.mkdir(parents=True)
+    folder = tmp_path / "runs" / "polish" / "auto" / "hilly-1" / "champion-23"
+    folder.mkdir(parents=True)
+    assert league.fine_tuned_champion(root, champion) is None  # no fine-tune yet
+    tuned = {"w": torch.tensor([1.1, 2.0]), "b": torch.tensor([0.4])}
+    torch.save({"learner": {"actor": champion}}, folder / "champion.pt")
+    torch.save({"kind": "polished_actor_v1", "actor": tuned}, folder / "polished-actor.pt")
+    check = {"a_mean_ms": 17915.4, "b_mean_ms": 17901.9, "a_finished": 100, "b_finished": 100}
+    result = folder / "result.json"
+    result.write_text(json.dumps({"check": check}), encoding="utf-8")
+
+    found = league.fine_tuned_champion(root, champion)
+    assert found is not None
+    assert found.path == folder / "polished-actor.pt"
+    assert (found.usual_ms, found.champion_ms) == (17901.9, 17915.4)
+    assert torch.equal(found.actor["w"], tuned["w"])
+    # A newer champion: the fine-tune was of the one before it.
+    newer = {"w": torch.tensor([1.0, 2.5]), "b": torch.tensor([0.5])}
+    assert league.fine_tuned_champion(root, newer) is None
+    # Not faster on the fine-tune's own check, or finishing fewer laps: the champion drives.
+    for worse in ({**check, "b_mean_ms": 17916.0}, {**check, "b_finished": 99}):
+        result.write_text(json.dumps({"check": worse}), encoding="utf-8")
+        assert league.fine_tuned_champion(root, champion) is None
+    # Not finished (no result yet): the champion drives.
+    result.unlink()
+    assert league.fine_tuned_champion(root, champion) is None
+
+
+def test_play_takes_a_fine_tuned_driver_only_when_faster_by_more_than_luck() -> None:
+    # A 7-minute race: a lower mean by luck alone, no clear gain start by start.
+    lucky = {
+        "difference_ms": -300.0, "give_or_take_ms": 1300.0, "b_faster_on": 52, "b_slower_on": 48
+    }
+    assert not league.clearly_faster(lucky)
+    # Faster beyond its own give-or-take, or faster on clearly more starts.
+    assert league.clearly_faster({**lucky, "give_or_take_ms": 250.0})
+    clear = {"difference_ms": -40.5, "give_or_take_ms": 56.6, "b_faster_on": 78, "b_slower_on": 20}
+    assert league.clearly_faster(clear)
+    # Slower or level start by start: never, whatever the means say.
+    assert not league.clearly_faster({**lucky, "difference_ms": 0.0, "give_or_take_ms": 1.0})
+    # A check from before these numbers were kept is judged by its means, as before.
+    assert league.clearly_faster({"a_mean_ms": 17915.4, "b_mean_ms": 17901.9})
+
+
+def test_a_stalled_league_with_long_races_trains_on_instead_of_fine_tuning() -> None:
+    assert league.fine_tune_too_long(429_042.0)  # G - Sanded Scree, 10 laps
+    assert not league.fine_tune_too_long(15_504.0)  # Vacanza
+    assert not league.fine_tune_too_long(None)  # no champion yet

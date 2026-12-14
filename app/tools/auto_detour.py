@@ -304,6 +304,8 @@ def trial_command(
         command.append("--learner-lean")
     if shared.fast_update:
         command.append("--learner-fast")
+    if shared.graph_update:
+        command.append("--learner-graph")
     if shared.replay_on_card:
         command.append("--learner-replay-on-card")
     if shared.replay_rows:

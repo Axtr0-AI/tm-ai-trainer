@@ -950,3 +950,25 @@ def test_a_replay_on_the_card_is_saved_a_piece_at_a_time(
         path = tmp_path / f"{name}.npy"
         shared_learner.save_rows(path, card, name)
         assert np.array_equal(np.load(path), card.rows(name)), name
+
+
+
+def test_a_practice_race_never_sets_the_fastest_lap_the_store_is_gated_by() -> None:
+    def packed(lap_ms: int | None, practice: bool = False) -> bytes:
+        spool = shared_learner.RowSpool(component_names=REWARD_COMPONENTS, max_rows=10)
+        spool.add([
+            ReplayRow(
+                observation=np.zeros(3, np.float32), action=(0.0, 1.0, 0.0), reward=0.1,
+                next_observation=np.zeros(3, np.float32), terminated=False, truncated=False,
+                n_steps=1, components=dict.fromkeys(REWARD_COMPONENTS, 0.0),
+            )
+        ])  # fmt: skip
+        chunk = spool.take(lap_ms, practice=practice)
+        assert chunk is not None
+        return chunk
+
+    assert not shared_learner.chunk_is_practice(packed(15_000))
+    assert shared_learner.chunk_is_practice(packed(12_296, practice=True))
+    assert shared_learner.chunk_lap_ms(packed(12_296, practice=True)) == 12_296
+    # Only a finished lap carries the mark.
+    assert not shared_learner.chunk_is_practice(packed(None, practice=True))

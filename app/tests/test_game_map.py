@@ -164,7 +164,9 @@ def test_the_finish_triggers_shape_ends_a_lap_the_game_does_not_end() -> None:
     # A start next to the finish does not count as crossing it ...
     near = [_frame(0, 199.0)] + [_frame(100 * n, 199.0 - 2.0 * n) for n in range(1, 80)]
     assert _drive(LapRecorder(FINGERPRINT, gate), near) is None
-    # ... and a race of two laps ends at the second crossing.
+    # ... and in a race of two laps, lap 1 ends at the first crossing; the recording goes on
+    # until the car is back on lap 1's road (tests/test_multilap_lap.py; until 2026-12-03 it
+    # needed the whole race, the second crossing).
     two = FinishZone(gate.vertices, gate.triangles, crossings=2)
     out_and_back = (
         [_frame(0, 100.0)]
@@ -173,7 +175,9 @@ def test_the_finish_triggers_shape_ends_a_lap_the_game_does_not_end() -> None:
     )
     recorder = LapRecorder(FINGERPRINT, two)
     lap = _drive(recorder, out_and_back)
-    assert lap is not None and lap.time_ms > 7_500 and recorder._crossings == 2
+    assert lap is not None and lap.race_laps == 2 and recorder._crossings == 1
+    assert lap.time_ms < 6_000 and lap.positions[lap.lap_end][0] <= 200.0
+    assert lap.positions[-1][0] < 151.0  # back where lap 1 went in its first half
     assert _drive(LapRecorder(FINGERPRINT, gate), out_and_back).time_ms < 6_000
 
 

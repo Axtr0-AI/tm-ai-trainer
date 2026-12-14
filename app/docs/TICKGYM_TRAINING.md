@@ -18,6 +18,13 @@ Training on maps other than TMRL-TRAIN, and how a map's reward line is made, is 
 - TICK 3.0 or newer is running (it starts the Optimizer service tickgym talks to).
 - `tickgym` is installed in the project environment: `.venv\Scripts\python.exe -m pip install tickgym`.
 - Trackmania does not have to be on the map, or open at all.
+- The panel's Brute force and Auto TAS use TICK's own brute force, which needs tickgym 1.2 or
+  newer and TICK 3.5 or newer: every attempt is timed at the finish, to fractions of a
+  millisecond, and the best lap is added to the input collection open in TICK when that is the
+  map's. With an older tickgym or TICK, Brute force falls back to the project's own search
+  (`tools/brute_force.py run --engine ours` picks that one) and Auto TAS does not start. To
+  get tickgym 1.2 in a trainer set up earlier: `.venv\Scripts\python.exe -m pip install -U tickgym`
+  (on Linux `.venv/bin/python -m pip install -U tickgym`).
 
 ## Start, stop, watch
 

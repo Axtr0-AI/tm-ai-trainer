@@ -26,7 +26,7 @@ import math
 import os
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -177,6 +177,14 @@ FASTER_FROM = 1.08
 # from more: by one over the square root of how often it was passed. The driver's own line
 # is passed thousands of times; a place only a detour reaches, a handful.
 NEWNESS_WEIGHT = 0.2
+# Practice with no detours (``aim_by_loss``): a share of the races of a car that takes no
+# detours, and how much more a place is practised for the time this car's laps lose in the
+# stretch after it (``SplitTimes.loss_ahead_s``), as a multiple of the average such loss.
+# Where its laps are all alike there is little to practise; where some lose seconds that
+# others do not, much. (Review of 2026-12-04: on Sanded Scree about half of the races that
+# did not finish stopped between lap metres 2,000 and 2,250.)
+NO_DETOUR_PRACTICE_SHARE = 0.25
+LOSS_WEIGHT = 3.0
 # Not saved: the last stretch (too little left to practise) and the first moments.
 LATEST_SAVE_PROGRESS = 0.95
 EARLIEST_SAVE_S = 1.0
@@ -231,6 +239,23 @@ SHARED_FILES_KEPT = 400
 # A rebuilt moment must be the one written down: the same race time and this near in speed.
 SAME_SPEED_MPS = 0.2
 
+# Where races get stuck. A race that gets stuck (stops making way, or drives backwards for
+# long) never reaches the finish, so it is left out of the split times and practice aimed
+# by loss never goes there. (2026-12-05, Sanded Scree: one race in twenty got stuck, most by
+# the moving show cars, rotors and pushers, and four of five new champions were turned down
+# for getting stuck in one of their sixteen test races.) So after such a race the car drives
+# that race's own actions again from the start, up to a moment ``STUCK_LEAD_S`` before the
+# furthest point it reached, and keeps that moment, with everything on the map moving as it
+# was, to practise getting past from there by its own driving.
+STUCK_ENDINGS = ("stuck", "sustained_backward")
+STUCK_LEAD_S = 4.0
+STUCK_CAPACITY = 12
+STUCK_SHARE = 0.5  # of practice races, while there are such moments
+STUCK_LATEST_PROGRESS = 0.995  # a race that got stuck just before the finish counts too
+STUCK_PAST_M = 50.0  # a race from such a moment got past where it stuck by this much ...
+STUCK_CLEARED = 3  # ... this many times in a row: learned, and the moment is let go
+STUCK_MOST_TRIES = 30  # let go all the same after this many races, to make room
+
 
 @dataclass(slots=True)
 class PracticePoint:
@@ -243,12 +268,16 @@ class PracticePoint:
     progress: float
     practised: int = 0
     promising: bool = False
-    tries: int = 0  # races taken up from here since it was found promising
-    wins: int = 0  # of those, the ones that were fast and reached the finish
+    tries: int = 0  # races taken up from here since it was found promising (or kept)
+    wins: int = 0  # of those, the ones that were fast and reached the finish (got past)
     # Every action driven from the start of the race to this moment (steering, throttle,
     # brake per decision), and the file this car wrote them to for the others.
     actions: tuple[tuple[float, float, float], ...] = ()
     file: Path | None = None
+    # A moment before where a race got stuck: how far along the line that race got (m),
+    # and how many races from here in a row have got past it since.
+    stuck_at_m: float | None = None
+    streak: int = 0
 
     def better_than(self, other: PracticePoint) -> bool:
         """Faster at the same place; at the same speed, the earlier."""
@@ -281,11 +310,23 @@ class PracticeBook:
         share: float = PRACTICE_SHARE,
         shared: Path | None = None,
         name: str = "car",
+        loss_ahead: Callable[[float], float] | None = None,
+        detours: bool = True,
     ) -> None:
         if capacity < 1 or not 0.0 <= share <= 1.0:
             raise ValueError("a practice book needs room for a point and a share from 0 to 1")
         self.capacity = capacity
         self.share = share
+        # The time lost in the stretch after a point of the lap (a share of the line), for
+        # aiming practice where it is lost; ``None``: not aimed so.
+        self.loss_ahead = loss_ahead
+        # What ``loss_ahead`` said for each saved point's place in the lap. It only changes
+        # when a whole lap is timed, which is at the end of a race, so it is asked again
+        # after each race (``end_race``), not at every save.
+        self._lost_at: dict[float, float] = {}
+        # Whether the car takes detours at all: a car that takes none is always left
+        # alone, and every race from a promising point is a try of it.
+        self.detours = detours
         self.shared = shared
         self.name = name
         self.loaded = 0  # promising points rebuilt from what other cars wrote down
@@ -297,6 +338,24 @@ class PracticeBook:
         self.promising: dict[tuple[int, int], PracticePoint] = {}
         self.passed: dict[tuple[int, int], int] = {}  # how often races came through a place
         self._race: list[PracticePoint] = []  # saved in the race being driven
+        # Moments before where races got stuck (``STUCK_ENDINGS``), and what the race being
+        # driven needs for one: where it was at each saving step (actions driven so far,
+        # race time, speed, metres along the line, metres to the side, share of the line),
+        # its actions, and how far along the line it got, and when.
+        self.stuck: dict[tuple[int, int], PracticePoint] = {}
+        self._trail: list[tuple[int, float, float, float, float, float]] = []
+        self._race_actions: Sequence[tuple[float, float, float]] = ()
+        self._furthest_m = -math.inf
+        self._furthest_s = 0.0
+        # A moment to rebuild before the next race: actions, race time, speed, place,
+        # metres the race got.
+        self._stuck_next: (
+            tuple[tuple[tuple[float, float, float], ...], float, float, tuple[int, int], float]
+            | None
+        ) = None
+        self.stuck_kept = 0
+        self.stuck_cleared = 0
+        self.stuck_missed = 0  # driven again, but the race did not repeat: not kept
         # Whether the race just chosen takes a detour (always, except from a promising
         # point the driver is to finish from by itself).
         self.exploring = True
@@ -311,9 +370,23 @@ class PracticeBook:
         far round the lap."""
 
         self._race = []
+        self._trail = []
+        self._race_actions = ()
+        self._furthest_m = -math.inf
+        self._furthest_s = 0.0
         self.exploring = True
-        if not (self.points or self.promising) or self._rng.random() >= self.share:
+        if not (self.points or self.promising or self.stuck) or self._rng.random() >= self.share:
             return None
+        if self.stuck and (not (self.points or self.promising) or self._rng.random() < STUCK_SHARE):
+            # Where a race got stuck: the moments tried least first. The driver is left
+            # alone from there: what is practised is getting past by its own driving.
+            entries = list(self.stuck.values())
+            weights = np.array([1.0 / (1.0 + entry.tries) for entry in entries])
+            chosen = entries[int(self._rng.choice(len(entries), p=weights / weights.sum()))]
+            chosen.practised += 1
+            self.practised += 1
+            self.exploring = False
+            return chosen
         if self.promising and (not self.points or self._rng.random() < PROMISING_SHARE):
             entries = list(self.promising.values())
             weights = np.array(
@@ -327,6 +400,8 @@ class PracticeBook:
         self.practised += 1
         if chosen.promising:
             self.exploring = bool(self._rng.random() < min(EXPLORE_MOST, 1.0 - chosen.chance))
+        if not self.detours:
+            self.exploring = False
         return chosen
 
     def weights(self, entries: list[PracticePoint]) -> np.ndarray:
@@ -336,7 +411,7 @@ class PracticeBook:
         for entry in entries:
             by_distance.setdefault(entry.place[0], []).append(entry.speed_mps)
         usual = {distance: float(np.median(speeds)) for distance, speeds in by_distance.items()}
-        return np.array(
+        weights = np.array(
             [
                 1.0 / math.sqrt(1.0 + self.passed.get(entry.place, 0))
                 + NEWNESS_WEIGHT / (1.0 + entry.practised)
@@ -346,6 +421,22 @@ class PracticeBook:
                 for entry in entries
             ]
         )
+        if self.loss_ahead is not None:
+            lost = np.array([self._lost_ahead(entry) for entry in entries])
+            if lost.size and float(lost.mean()) > 0.0:
+                weights = weights + LOSS_WEIGHT * lost / float(lost.mean())
+        return weights
+
+    def _lost_ahead(self, entry: PracticePoint) -> float:
+        """The time this car's laps lose in the stretch after ``entry``; 0 when practice
+        is not aimed by loss."""
+
+        if self.loss_ahead is None:
+            return 0.0
+        lost = self._lost_at.get(entry.progress)
+        if lost is None:
+            lost = self._lost_at[entry.progress] = float(self.loss_ahead(entry.progress))
+        return lost
 
     def offer(
         self,
@@ -361,14 +452,32 @@ class PracticeBook:
         ``actions`` is every action driven from the start of the race to this moment (it is
         what lets another car rebuild the moment). Returns whether it was saved."""
 
+        frame, projection = result.frame, result.projection  # type: ignore[attr-defined]
+        self._race_actions = actions
+        along_m = float(projection.arc_length_m)
+        if along_m > self._furthest_m:
+            self._furthest_m = along_m
+            self._furthest_s = int(frame.race_time_ms) / 1000
         if decisions % SAVE_EVERY_DECISIONS:
             return False
         if result.terminated or result.truncated:  # type: ignore[attr-defined]
             return False
-        frame, projection = result.frame, result.projection  # type: ignore[attr-defined]
         time_s = int(frame.race_time_ms) / 1000
         progress = float(projection.progress_fraction)
-        if time_s < EARLIEST_SAVE_S or progress > LATEST_SAVE_PROGRESS:
+        if time_s < EARLIEST_SAVE_S:
+            return False
+        # Where the race was, should it get stuck a little further on.
+        self._trail.append(
+            (
+                len(actions),
+                time_s,
+                float(frame.speed_mps),
+                along_m,
+                float(projection.signed_lateral_m),
+                progress,
+            )
+        )
+        if progress > LATEST_SAVE_PROGRESS:
             return False
         place = (
             int(float(projection.arc_length_m) // PLACE_LENGTH_M),
@@ -408,12 +517,28 @@ class PracticeBook:
         *,
         fast_from_s: float | None,
         finished: bool,
+        stuck: bool = False,
     ) -> None:
         """The race is over. ``started`` is the point it was taken up from, ``fast_from_s``
         the race time it became clearly faster than the car's whole laps (``None``: never),
-        ``finished`` whether it reached the finish. A race from a promising point counts as
-        a try of it only if the driver was left alone (``exploring`` was not set)."""
+        ``finished`` whether it reached the finish, ``stuck`` whether it ended for getting
+        stuck (``STUCK_ENDINGS``). A race from a promising point counts as a try of it only
+        if the driver was left alone (``exploring`` was not set)."""
 
+        if (
+            started is not None
+            and started.stuck_at_m is not None
+            and self.stuck.get(started.place) is started
+        ):
+            started.tries += 1
+            past = self._furthest_m >= started.stuck_at_m + STUCK_PAST_M
+            started.wins += past
+            started.streak = started.streak + 1 if past else 0
+            if started.streak >= STUCK_CLEARED or started.tries >= STUCK_MOST_TRIES:
+                self.stuck_cleared += started.streak >= STUCK_CLEARED
+                self._drop(environment, started)
+        if stuck:
+            self._note_stuck()
         if started is not None and started.promising and not self.exploring:
             started.tries += 1
             started.wins += fast_from_s is not None and finished
@@ -440,6 +565,65 @@ class PracticeBook:
                 self.promoted += 1
                 self._write_down(entry)
         self._race = []
+        self._lost_at.clear()  # a whole lap may have been timed: asked afresh
+
+    def _note_stuck(self) -> None:
+        """The race just driven got stuck: pick its moment ``STUCK_LEAD_S`` before the
+        furthest point it reached, to be rebuilt before the next race (``take_stuck``)."""
+
+        before_s = self._furthest_s - STUCK_LEAD_S
+        moment = next((seen for seen in reversed(self._trail) if seen[1] <= before_s), None)
+        if moment is None or not self._race_actions:
+            return  # it got stuck within moments of where it began
+        driven, time_s, speed, along_m, side_m, progress = moment
+        if progress > STUCK_LATEST_PROGRESS:
+            return
+        place = (int(along_m // PLACE_LENGTH_M), round(side_m / PLACE_WIDTH_M))
+        if place in self.stuck:
+            return  # practised from already
+        actions = tuple(tuple(action) for action in self._race_actions[:driven])
+        self._stuck_next = (actions, time_s, speed, place, self._furthest_m)  # type: ignore[assignment]
+
+    def take_stuck(self, environment: object) -> int:
+        """Rebuild the moment before where the last race got stuck, if there is one, by
+        driving that race's actions again from the start, and keep it. Only between races,
+        as ``take_shared``: the caller must start a new race if the number returned (the
+        races driven again here) is not zero."""
+
+        waiting, self._stuck_next = self._stuck_next, None
+        if waiting is None:
+            return 0
+        actions, time_s, speed, place, stuck_at_m = waiting
+        result = environment.reset()  # type: ignore[attr-defined]
+        for steering, throttle, brake in actions:
+            result = environment.step(Action(steering, throttle, brake))  # type: ignore[attr-defined]
+            if result.terminated or result.truncated:
+                self.stuck_missed += 1
+                return 1
+        frame = result.frame
+        same = (
+            abs(int(frame.race_time_ms) / 1000 - time_s) < 0.001
+            and abs(float(frame.speed_mps) - speed) <= SAME_SPEED_MPS
+        )
+        if not same:
+            self.stuck_missed += 1
+            return 1
+        if len(self.stuck) >= STUCK_CAPACITY:
+            # Room is made by the moment tried most: there is least left to learn from it.
+            self._drop(environment, max(self.stuck.values(), key=lambda entry: entry.tries))
+        entry = PracticePoint(
+            environment.save_point(result),  # type: ignore[attr-defined]
+            place,
+            time_s,
+            float(frame.speed_mps),
+            float(result.projection.progress_fraction),
+            actions=actions,
+            stuck_at_m=stuck_at_m,
+        )
+        self.stuck[place] = entry
+        self._fit(environment)
+        self.stuck_kept += 1
+        return 1
 
     def take_shared(self, environment: object, now_s: float | None = None) -> int:
         """Rebuild promising points other cars wrote down (or this car, before a restart)
@@ -566,14 +750,30 @@ class PracticeBook:
 
     def _fit(self, environment: object) -> None:
         """Keep to the simulator's limit: ordinary points give way, the place races pass
-        through most first (it is the best known)."""
+        through most first (it is the best known). When practice is aimed by loss, the
+        point with the least time lost after it gives way first, and the place passed most
+        only among equals (before any lap is timed, all lose nothing)."""
 
-        while self.points and len(self.points) + len(self.promising) > self.capacity:
-            most = max(self.points.values(), key=lambda entry: self.passed.get(entry.place, 0))
-            self._drop(environment, most)
+        while self.points and (
+            len(self.points) + len(self.promising) + len(self.stuck) > self.capacity
+        ):
+            # (2026-12-05, worked out, not measured: kept by how often they were passed, a
+            # car with no detours on Sanded Scree, 27.8 km and some 700 places with room
+            # for 56, would keep the places its laps seldom pass, wherever they are, and
+            # few where its laps lose time.)
+            least = min(
+                self.points.values(),
+                key=lambda entry: (self._lost_ahead(entry), -self.passed.get(entry.place, 0)),
+            )
+            self._drop(environment, least)
 
     def _drop(self, environment: object, entry: PracticePoint) -> None:
-        held = self.promising if entry.promising else self.points
+        if entry.promising:
+            held = self.promising
+        elif entry.stuck_at_m is not None:
+            held = self.stuck
+        else:
+            held = self.points
         if held.get(entry.place) is entry:
             del held[entry.place]
         environment.discard_point(entry.point)  # type: ignore[attr-defined]
@@ -597,30 +797,52 @@ class PracticeBook:
 
 SPLIT_MARKS = np.linspace(0.0, 1.0, 51)  # every 2 % of the way round
 SPLIT_LAPS_KEPT = 30
+# A long race is marked every this many metres instead (G - Sanded Scree, 27.8 km: 2 % is
+# 555 m, too coarse to say where a lap loses its time), up to this many marks.
+SPLIT_EVERY_M = 20.0
+SPLIT_MOST_MARKS = 2001
+# How far ahead of a saved point the time lost there is counted when aiming practice.
+LOSS_AHEAD_M = 200.0
+
+
+def split_marks_for(length_m: float | None) -> int:
+    """How many marks a line of this length is timed at: every 2 % (51), or every
+    ``SPLIT_EVERY_M`` on a line longer than 1 km, up to ``SPLIT_MOST_MARKS``."""
+
+    if length_m is None or not length_m > 0:
+        return len(SPLIT_MARKS)
+    return int(min(SPLIT_MOST_MARKS, max(len(SPLIT_MARKS), round(length_m / SPLIT_EVERY_M) + 1)))
 
 
 class SplitTimes:
     """How long this car's whole laps take to each point of the lap, and how fast they
     are there."""
 
-    def __init__(self) -> None:
+    def __init__(self, marks: int = len(SPLIT_MARKS)) -> None:
+        if marks < 2:
+            raise ValueError("a lap is timed at two marks at least")
+        self.marks = np.linspace(0.0, 1.0, marks)
         self._laps: list[np.ndarray] = []
         self._lap_speeds: list[np.ndarray] = []
-        self._times = np.full(len(SPLIT_MARKS), np.nan)
-        self._speeds = np.full(len(SPLIT_MARKS), np.nan)
+        self._times = np.full(len(self.marks), np.nan)
+        self._speeds = np.full(len(self.marks), np.nan)
         self._last: tuple[float, float] | None = None
         self._next = 0
         # Worked out when a lap is added, not when asked: a car asks at every decision.
         # (Measured 2026-11-14: working the usual speeds out at each decision made scouts
         # drive 2.5 times fewer races.)
         self._best: tuple[np.ndarray, np.ndarray] | None = None  # marks, fastest times
+        self._middle: tuple[np.ndarray, np.ndarray] | None = None  # marks, middle times
         self._usual: tuple[list[float], list[float]] | None = None  # marks, usual speeds
+        # The time lost from each mark to the next (the average lap's against the fastest
+        # lap's there), added up from the start: what aims practice (``loss_ahead_s``).
+        self._lost: np.ndarray | None = None
 
     def start(self) -> None:
         """A whole lap begins."""
 
-        self._times = np.full(len(SPLIT_MARKS), np.nan)
-        self._speeds = np.full(len(SPLIT_MARKS), np.nan)
+        self._times = np.full(len(self.marks), np.nan)
+        self._speeds = np.full(len(self.marks), np.nan)
         self._last = None
         self._next = 0
 
@@ -630,8 +852,8 @@ class SplitTimes:
         if self._last is None:
             self._last = (min(progress, 0.0), min(time_s, 0.0))
         before, before_s = self._last
-        while self._next < len(SPLIT_MARKS) and progress >= SPLIT_MARKS[self._next]:
-            mark = float(SPLIT_MARKS[self._next])
+        while self._next < len(self.marks) and progress >= self.marks[self._next]:
+            mark = float(self.marks[self._next])
             share = 1.0 if progress <= before else (mark - before) / (progress - before)
             self._times[self._next] = before_s + min(1.0, max(0.0, share)) * (time_s - before_s)
             self._speeds[self._next] = speed_mps
@@ -646,18 +868,29 @@ class SplitTimes:
         self._lap_speeds.append(self._speeds)
         del self._laps[:-SPLIT_LAPS_KEPT]
         del self._lap_speeds[:-SPLIT_LAPS_KEPT]
-        self._times = np.full(len(SPLIT_MARKS), np.nan)
-        self._speeds = np.full(len(SPLIT_MARKS), np.nan)
+        self._times = np.full(len(self.marks), np.nan)
+        self._speeds = np.full(len(self.marks), np.nan)
+        laps = np.stack(self._laps)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            best = np.nanmin(np.stack(self._laps), axis=0)
+            best = np.nanmin(laps, axis=0)
+            middle = np.nanmedian(laps, axis=0)
             usual = np.nanpercentile(np.stack(self._lap_speeds), USUAL_SPEED_PERCENTILE, axis=0)
+            stretches = np.diff(laps, axis=1)
+            # The average, not the middle: a mistake made in fewer than half of the laps
+            # leaves the middle lap clean there, and practice would never be aimed at it.
+            # (2026-12-05, Sanded Scree: a turn missed in about a third of the laps cost
+            # 4.5 s each time, the whole gap between the usual 7:05 race and the 6:53 one.)
+            lost = np.nanmean(stretches, axis=0) - np.nanmin(stretches, axis=0)
         known = ~np.isnan(best)
-        self._best = (SPLIT_MARKS[known], best[known]) if known.any() else None
+        self._best = (self.marks[known], best[known]) if known.any() else None
+        known = ~np.isnan(middle)
+        self._middle = (self.marks[known], middle[known]) if known.any() else None
+        self._lost = np.concatenate(([0.0], np.cumsum(np.nan_to_num(np.maximum(lost, 0.0)))))
         known = ~np.isnan(usual)
         self._usual = None
         if len(self._lap_speeds) >= FAST_NEEDS_LAPS and known.any():
-            self._usual = (SPLIT_MARKS[known].tolist(), usual[known].tolist())
+            self._usual = (self.marks[known].tolist(), usual[known].tolist())
 
     def usual_s(self, progress: float) -> float | None:
         """The fastest time, over the laps kept, to get ``progress`` of the way round;
@@ -670,11 +903,40 @@ class SplitTimes:
             return None
         return float(np.interp(progress, marks, best))
 
-    def lap_worth_ms(self, start_progress: float, start_s: float, finish_s: float) -> int | None:
-        """What a race taken up at a saved point is worth as a lap time."""
+    def middle_s(self, progress: float) -> float | None:
+        """The middle time, over the laps kept, to get ``progress`` of the way round;
+        ``None`` while no whole lap has been timed that far."""
 
-        usual = self.usual_s(start_progress)
-        return None if usual is None else round((usual + finish_s - start_s) * 1000)
+        if self._middle is None:
+            return None
+        marks, middle = self._middle
+        if progress > float(marks[-1]) or progress < 0.0:
+            return None
+        return float(np.interp(progress, marks, middle))
+
+    def lap_worth_ms(self, start_progress: float, start_s: float, finish_s: float) -> int | None:
+        """What a race taken up at a saved point is worth as a lap time: the middle lap's
+        time to where it began, plus the time driven from there. (Not the fastest time to
+        there: stitched from the best of every lap, that made practice races look faster
+        than any lap driven, 12.296 s against 12.345 s on Puzzle, review of 2026-12-04.)"""
+
+        middle = self.middle_s(start_progress)
+        return None if middle is None else round((middle + finish_s - start_s) * 1000)
+
+    def loss_ahead_s(self, progress: float, ahead: float) -> float:
+        """The time this car's laps lose on average against its fastest one, stretch by
+        stretch, from ``progress`` to ``ahead`` further round (shares of the line); 0 until
+        a lap has been timed."""
+
+        if self._lost is None:
+            return 0.0
+        last = len(self.marks) - 1
+        index = np.interp(
+            [progress, min(1.0, progress + max(0.0, ahead))], self.marks, np.arange(len(self.marks))
+        )
+        start, end = (min(last, max(0.0, float(value))) for value in index)
+        lost = np.interp([start, end], np.arange(len(self._lost)), self._lost)
+        return float(max(0.0, lost[1] - lost[0]))
 
     def usual_speed_mps(self, progress: float) -> float | None:
         """The usual speed, over the laps kept, about ``progress`` of the way round;

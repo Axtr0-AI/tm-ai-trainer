@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -158,6 +159,19 @@ MAX_MEMBERS = 32
 # How a session's stop reason begins when the league stalled and its champion is to
 # be fine-tuned (``SessionLimits.polish_after_stall_minutes``).
 STALL_REASON = "no faster champion"
+# The automatic fine-tune judges its small changes on real laps. On long races one lap's
+# time swings by seconds from start to start (G - Sanded Scree, 10 laps of 43 s: about
+# 6.5 s per start, 2026-12-04), so it cannot see a gain of hundredths and would only stop a
+# league that is still getting faster. Above this champion time a stalled league trains on.
+FINE_TUNE_LONGEST_RACE_MS = 60_000.0
+
+
+def fine_tune_too_long(champion_ms: float | None) -> bool:
+    """Whether races this long are past what the automatic fine-tune can measure."""
+
+    return champion_ms is not None and champion_ms > FINE_TUNE_LONGEST_RACE_MS
+
+
 # A shared learner rewrites learner-status.json every 5 seconds while it learns. Silent this
 # long after its first write, it is taken to be frozen (on 20 November one hung in a disk
 # write for 27 minutes while the cars drove its last driver). The block step's trials use
@@ -325,6 +339,9 @@ class SharedLearnerSpec:
     # Set: the learner also groups the driver's guard and the metrics and judges only the
     # drawn pedal choice in its targets (fast_learner.py): the same learning again.
     fast_update: bool = False
+    # Set: the learner records that update on the graphics card once and replays it
+    # (graph_learner.py): the same learning to rounding, with more updates a second.
+    graph_update: bool = False
     # More than 0: after a change of reward or discount, the learner's first updates teach
     # only the critics, so the trained driver is not unlearned while they catch up.
     critic_warmup_updates: int = 0
@@ -381,7 +398,10 @@ class SharedLearnerSpec:
                     ("a critic warm-up", self.critic_warmup_updates),
                     ("exploring until a champion", self.explore_until_champion),
                     ("a running average of the driver", self.average_decay is not None),
-                    ("the lean or fast update", self.lean_update or self.fast_update),
+                    (
+                        "the lean, fast or graph update",
+                        self.lean_update or self.fast_update or self.graph_update,
+                    ),
                     ("a replay size", self.replay_rows),
                     ("a replay on the card", self.replay_on_card),
                 )
@@ -463,6 +483,8 @@ class SharedLearnerSpec:
             record["lean_update"] = True
         if self.fast_update:
             record["fast_update"] = True
+        if self.graph_update:
+            record["graph_update"] = True
         if self.critic_warmup_updates:
             record["critic_warmup_updates"] = self.critic_warmup_updates
         if self.start_tries:
@@ -505,6 +527,7 @@ class SharedLearnerSpec:
             practice=raw.get("practice") is True,
             lean_update=raw.get("lean_update") is True,
             fast_update=raw.get("fast_update") is True,
+            graph_update=raw.get("graph_update") is True,
             critic_warmup_updates=int(raw.get("critic_warmup_updates", 0)),
             start_tries=(
                 float(raw["start_tries"])
@@ -781,6 +804,127 @@ def read_champion_file(path: Path, log: Callable[[str], None] = print) -> tuple[
     return backup, older
 
 
+# Where tools/auto_polish.py keeps the fine-tunes of a run's champions, beside runs/forever:
+# runs/polish/auto/<run>/<champion>/ with champion.pt (the driver it started from),
+# polished-actor.pt and, once finished, result.json.
+FINE_TUNE_FOLDER = Path("runs") / "polish" / "auto"
+
+
+@dataclass(frozen=True, slots=True)
+class FineTunedChampion:
+    """The driver a finished fine-tune made of the champion that stands in a run now."""
+
+    path: Path
+    actor: dict[str, Any]
+    usual_ms: float  # its mean lap on the fine-tune's held-out real laps
+    champion_ms: float  # the champion's mean on the same laps
+
+
+def _actor_weights(saved: Any) -> dict[str, Any] | None:
+    """The driver's weights in a saved file: a champion's, a fine-tune's or a learner's."""
+
+    if isinstance(saved, dict):
+        if isinstance(saved.get("actor"), dict):
+            return saved["actor"]
+        learner = saved.get("learner")
+        if isinstance(learner, dict) and isinstance(learner.get("actor"), dict):
+            return learner["actor"]
+    return None
+
+
+def clearly_faster(check: dict[str, Any]) -> bool:
+    """Whether a fine-tune's final check shows it faster by more than luck: start by start
+    it must gain on average by more than its own give-or-take (two standard errors), or be
+    faster on clearly more starts than it is slower (a sign test at about two standard
+    deviations). A lower mean alone is not enough: on a 7-minute race two equal drivers
+    differ by about a second from start to start, so a fine-tune that changed nothing
+    would replace the played driver about half the time. A check written before these
+    numbers were kept (no ``difference_ms``) is judged by its means, as it was then."""
+
+    difference = check.get("difference_ms")
+    if not isinstance(difference, int | float) or isinstance(difference, bool):
+        return True
+    if difference >= 0:
+        return False
+    give_or_take = check.get("give_or_take_ms")
+    if (
+        isinstance(give_or_take, int | float)
+        and not isinstance(give_or_take, bool)
+        and difference + give_or_take < 0
+    ):
+        return True
+    faster, slower = check.get("b_faster_on"), check.get("b_slower_on")
+    if isinstance(faster, int) and isinstance(slower, int) and faster + slower > 0:
+        return (faster - slower) >= 2.0 * math.sqrt(faster + slower)
+    return False
+
+
+def fine_tuned_champion(root: Path, champion_actor: dict[str, Any]) -> FineTunedChampion | None:
+    """The driver the automatic fine-tune made of the champion whose weights are
+    ``champion_actor``, when its own final check timed it faster than that champion on
+    the same held-out real laps and it finished as many of them; ``None`` otherwise (no
+    finished fine-tune, one of an earlier champion, one that gained nothing). A fine-tune
+    is tied to the champion by weights: it keeps a copy of the driver it started from."""
+
+    import torch
+
+    from tmrl_speedrun.safe_load import load_state
+
+    if len(root.parents) < 3:
+        return None
+    polish = root.parents[2] / FINE_TUNE_FOLDER / root.name
+
+    def newest_first(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    try:
+        results = sorted(polish.glob("*/result.json"), key=newest_first, reverse=True)
+    except OSError:
+        return None
+    for result_path in results:
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        check = result.get("check") if isinstance(result, dict) else None
+        if not isinstance(check, dict):
+            continue
+        numbers = [check.get(key) for key in ("a_mean_ms", "b_mean_ms", "a_finished", "b_finished")]
+        if not all(
+            isinstance(number, (int, float)) and not isinstance(number, bool) for number in numbers
+        ):
+            continue
+        champion_ms, usual_ms, champion_finished, finished = (float(n) for n in numbers)
+        if not (usual_ms < champion_ms and finished >= champion_finished):
+            continue
+        if not clearly_faster(check):
+            continue
+        folder = result_path.parent
+        try:
+            started = _actor_weights(load_state(folder / "champion.pt"))
+            tuned = _actor_weights(load_state(folder / "polished-actor.pt"))
+        except Exception:  # a missing or unreadable file: this fine-tune is not used
+            continue
+        if started is None or tuned is None:
+            continue
+        if set(started) != set(champion_actor) or set(tuned) != set(champion_actor):
+            continue
+        same = all(
+            torch.equal(torch.as_tensor(started[key]), torch.as_tensor(champion_actor[key]))
+            for key in champion_actor
+        )
+        fits = all(
+            torch.as_tensor(tuned[key]).shape == torch.as_tensor(champion_actor[key]).shape
+            for key in champion_actor
+        )
+        if same and fits:
+            return FineTunedChampion(folder / "polished-actor.pt", tuned, usual_ms, champion_ms)
+    return None
+
+
 def _file_mark(path: Path) -> tuple[int, int] | None:
     """(change time, size) of a file, or ``None`` when it is not there."""
 
@@ -946,6 +1090,7 @@ class FileChampionBoard:
         actor_payload: dict[str, Any],
         protocol: str = "single_start_v1",
         lap_from: Path | None = None,
+        details: dict[str, Any] | None = None,
     ) -> bool:
         """Make this champion the league's best unless a faster one is already there.
 
@@ -976,6 +1121,9 @@ class FileChampionBoard:
                 "published_at_utc": _now_utc(),
                 "time_semantics": TIME_SEMANTICS,
             }
+            # Extra facts about the champion (``finished_all``); never the fields above.
+            for key, value in (details or {}).items():
+                record.setdefault(key, value)
             fastest = fastest_before(recorded, time_ms, protocol)
             if fastest is not None:
                 record["fastest_ever"] = fastest
@@ -1795,8 +1943,20 @@ class LeagueAggregator:
                 "decision_period_s": DECISION_PERIOD_S,
             },
             "time_semantics": TIME_SEMANTICS,
+            # What a test lap that does not finish scores, as the cars say: the panel's
+            # records read lap times against it (a 7-minute lap is a lap, not a non-finish).
+            **self._nonfinish_score(),
             **summary,
         }
+
+    def _nonfinish_score(self) -> dict[str, int]:
+        scores = [
+            int(value)
+            for view in self.views
+            if isinstance(value := _mapping(view.monitor.status).get("nonfinish_score_ms"), int)
+            and not isinstance(value, bool)
+        ]
+        return {"nonfinish_score_ms": max(scores)} if scores else {}
 
     def write_status(self, *, running: bool, active: set[str]) -> None:
         # The status is rewritten every few seconds, so one that cannot be written because

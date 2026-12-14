@@ -960,10 +960,11 @@ def test_repeatable_laps_are_tested_from_several_starts(
             3: 54_000, 4: 53_900, 5: 54_200, 6: 54_000,
             # The candidate led, so the re-test uses fresh starts 2 and 3 (candidate first).
             7: 54_100, 8: 54_050, 9: 53_800, 10: 54_150,
-            # Test 2 against the new champion (champion first): starts 0 and 1 again.
-            13: 53_900, 14: 54_300, 15: 54_000, 16: 54_300,
-            # Test 3: the champion's laps are remembered, only the candidate drives.
-            19: 54_250, 20: 54_350,
+            # Test 2 against the new champion: its laps on starts 0 and 1 are the ones it
+            # drove as the candidate (laps repeat exactly), so only the candidate drives.
+            13: 54_300, 14: 54_300,
+            # Test 3: the same; only the candidate drives.
+            17: 54_250, 18: 54_350,
         },
     )  # fmt: skip
     trainer.run(game, stop_requested=lambda: trainer.counters.eval_blocks >= 4)
@@ -975,7 +976,7 @@ def test_repeatable_laps_are_tested_from_several_starts(
     tests = [event for event in events if event["event"] == "evaluation"]
     assert [test["decision"] for test in tests] == ["promote", "keep", "keep"]
     # Both drivers faced starts 0-1, then 2-3; each lap is timed from its own start.
-    assert game.delays == [1, 1, 2, 2, 3, 3, 1, 1, 1]
+    assert game.delays == [1, 1, 2, 2, 3, 3, 1, 1]
     assert tests[0]["candidate_ms"] == [53_900, 54_000, 54_100, 53_800]
     assert tests[0]["champion_ms"] == [54_000, 54_200, 54_050, 54_150]
     assert tests[0]["candidate_mean_ms"] == 53_950 and tests[0]["champion_mean_ms"] == 54_100
@@ -983,11 +984,125 @@ def test_repeatable_laps_are_tested_from_several_starts(
     assert trainer.counters.promotions == 1
     assert trainer.champion_record["time_ms"] == pytest.approx(53_950.0)
     assert tests[1]["champion_ms"] == [53_900, 54_000]
-    # Test 3 reused the champion's laps: 20 laps were driven, not 22.
+    assert tests[1]["candidate_ms"] == [54_300, 54_300]
+    # Tests 2 and 3 reused the champion's laps: 18 laps were driven, not 22.
     assert tests[2]["champion_ms"] == [53_900, 54_000]
     assert tests[2]["candidate_ms"] == [54_250, 54_350]
-    assert game.finished_laps == list(range(1, 21))
+    assert game.finished_laps == list(range(1, 19))
     assert any("(start 1)" in line for line in lines)
+
+
+def test_a_new_champion_is_timed_on_fresh_starts_no_test_chose_it_on(
+    forever_config: Any, project_config: Any, tmp_path: Path
+) -> None:
+    trainer = _seed(forever_config, tmp_path, champion_timing_laps=2)
+    game = RepeatableGame(
+        project_config,
+        {
+            # Test 1 (champion first): starts 0 and 1; the candidate leads.
+            3: 54_000, 4: 53_900, 5: 54_200, 6: 54_000,
+            # Re-test on starts 2 and 3 (candidate first): promoted.
+            7: 54_100, 8: 54_050, 9: 53_800, 10: 54_150,
+            # The new champion alone on the timing starts 4 and 5.
+            11: 54_400, 12: 54_600,
+        },
+    )  # fmt: skip
+    trainer.run(game, stop_requested=lambda: len(game.finished_laps) >= 12)
+
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "run" / forever.EVENTS_FILE).read_text().splitlines()
+    ]
+    tests = [event for event in events if event["event"] == "evaluation"]
+    assert tests[0]["decision"] == "promote"
+    assert tests[0]["timing_ms"] == [54_400, 54_600]
+    assert game.delays[-2:] == [4, 5]
+    # Its time is the fresh starts' average, not the 53,950 ms of the starts it won on.
+    assert trainer.champion_record["time_ms"] == pytest.approx(54_500.0)
+    assert trainer.champion_record["timed_on_fresh_starts"] is True
+    assert trainer.champion_record["finished_all"] is True
+
+
+def test_a_champion_that_finishes_more_laps_replaces_one_that_finishes_none(
+    forever_config: Any, project_config: Any, tmp_path: Path
+) -> None:
+    from tmrl_speedrun.forever_league import FileChampionBoard
+    from tmrl_speedrun.shared_learner import CHAMPION_RECORD_FILE, champion_finishes_all
+
+    (tmp_path / "league").mkdir()
+    board = FileChampionBoard(tmp_path / "league")
+    trainer = _league_member(forever_config, tmp_path, "m01", 1, board)
+    script = {
+        # Test 1 (champion first): the champion finishes nothing, the candidate one of two.
+        3: None, 4: 54_000, 5: None, 6: None,
+        # Re-test (candidate first): the candidate finishes one more, the champion none.
+        7: 54_500, 8: None, 9: None, 10: None,
+    }  # fmt: skip
+    game = ScriptedGame(project_config, lambda lap: script.get(lap, 55_000))
+    trainer.run(game, stop_requested=lambda: trainer.counters.eval_blocks >= 2)
+
+    assert trainer.counters.promotions == 1  # before 2026-12-04: never, it missed laps
+    assert trainer.champion_record["finished_all"] is False
+    record = board.read()
+    assert record is not None and record["finished_all"] is False
+    # The shared learner keeps exploring until a champion finishes every lap.
+    assert not champion_finishes_all(tmp_path / "league" / CHAMPION_RECORD_FILE)
+
+
+def test_a_re_test_must_win_by_more_than_the_start_to_start_noise(
+    forever_config: Any, tmp_path: Path
+) -> None:
+    trainer = _seed(forever_config, tmp_path, promote_margin_ms=10.0, promote_noise_factor=1.0)
+
+    def laps(*times: int) -> list[Any]:
+        return [forever.LapResult("x", "finish", 10, ms) for ms in times]
+
+    champion = laps(430_000, 430_000, 430_000, 430_000)
+    # A 7-minute race: 300 ms ahead on average, but each start swings by seconds.
+    noisy = laps(424_000, 436_000, 425_000, 433_800)
+    assert trainer._promote_margin(noisy, champion) > 2_000
+    assert trainer.decide(noisy, champion, confirmation=True) == "keep"
+    # Steadily ahead by 300 ms on every start: promoted.
+    steady = laps(429_700, 429_690, 429_710, 429_700)
+    assert trainer.decide(steady, champion, confirmation=True) == "promote"
+    # Without the noise factor the fixed margin alone decides, as before.
+    (tmp_path / "plain").mkdir()
+    plain = _seed(forever_config, tmp_path / "plain", promote_margin_ms=10.0)
+    assert plain.decide(noisy, champion, confirmation=True) == "promote"
+
+
+def test_a_tester_of_a_shared_learner_tests_against_the_leagues_fastest_champion(
+    forever_config: Any, tmp_path: Path
+) -> None:
+    from tmrl_speedrun.forever_league import FileChampionBoard
+
+    (tmp_path / "league").mkdir()
+    board = FileChampionBoard(tmp_path / "league")
+    fast = _league_member(forever_config, tmp_path, "m01", 1, board)
+    with torch.no_grad():
+        for parameter in fast._champion_actor.parameters():
+            parameter.add_(0.25)
+    fast.champion_state = {
+        **fast.champion_state,
+        "actor": {k: v.clone() for k, v in fast._champion_actor.state_dict().items()},
+    }
+    fast.champion_record = {"time_ms": 53_000.0, "finished_all": True}
+    fast._league_sync(promoted=True)
+
+    slow = _league_member(forever_config, tmp_path, "m02", 2, board)
+    slow.champion_record = {"time_ms": 54_000.0, "finished_all": True}
+    slow.remote = object()  # its driver is a shared learner's
+    driver_before = {k: v.clone() for k, v in slow.learner.actor.state_dict().items()}
+    slow._league_sync(promoted=False)
+
+    assert slow.counters.adoptions == 1
+    assert slow.champion_record["origin"] == "adopted"
+    assert slow.champion_record["time_ms"] == 53_000.0
+    for key, value in fast._champion_actor.state_dict().items():
+        assert torch.equal(slow._champion_actor.state_dict()[key], value)
+    # The car's own driver is still the shared learner's, untouched.
+    for key, value in driver_before.items():
+        assert torch.equal(slow.learner.actor.state_dict()[key], value)
 
 
 def test_league_members_only_compare_times_measured_the_same_way(
@@ -1221,7 +1336,9 @@ class _KeptRemote:
     def send(self, rows: Any) -> None:
         self.rows += list(rows)
 
-    def flush(self, *, finished: bool = False, lap_ms: int | None = None) -> bool:
+    def flush(
+        self, *, finished: bool = False, lap_ms: int | None = None, practice: bool = False
+    ) -> bool:
         self.flushes.append((finished, lap_ms))
         return True
 

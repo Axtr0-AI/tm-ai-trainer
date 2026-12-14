@@ -246,10 +246,6 @@ def test_a_chosen_recipe_replaces_the_usual_one_for_every_kind_of_run(runs: Path
             {"new_run_backend": "league_gpu", "new_run_fresh": True, "learner_scouts": 9},
             "at most 8 can be detour scouts",
         ),
-        (
-            {"new_run_backend": "league_gpu", "new_run_fresh": True, "learner_practice": True},
-            "needs at least one detour scout",
-        ),
         ({"new_run_recipe": "gone.toml"}, "not in configs/ any more"),
         (
             {"new_run_backend": "league_gpu", "new_run_fresh": True, "new_run_recipe": SMALL},
@@ -1589,3 +1585,28 @@ def test_the_experiments_are_on_the_tab_for_gpu_leagues_and_say_what_is_known() 
     board = placed["record_board"][1].more
     assert "0.013 to 0.022 s" in board and "3 of 3 leagues" in board
     assert "Not yet tried as part of a real run" in board
+
+
+def test_practice_from_saved_moments_needs_no_detour_scout(runs: Path) -> None:
+    settings = panel.PanelSettings(
+        new_run_backend="league_gpu", new_run_fresh=True, learner_practice=True
+    )
+    panel.check_advanced_choices(settings)  # not refused
+    arguments = panel.gpu_learner_arguments(settings)
+    assert "--learner-practice" in arguments and "--learner-scouts" not in arguments
+
+
+def test_old_saved_settings_take_full_lock_steering_and_a_later_choice_is_kept(
+    runs: Path,
+) -> None:
+    v1, v2 = "live_gamepad_v1", "live_gamepad_v2"
+    # Saved before full lock existed: v1 was the default, not a choice.
+    old = panel.PanelSettings.from_json({"run_name": "main", "gym_steering": v1})
+    assert old.gym_steering == v2 and old.settings_format == panel.SETTINGS_FORMAT
+    # Chosen and saved by this panel: kept.
+    chosen = panel.PanelSettings.from_json(
+        {"run_name": "main", "gym_steering": v1, "settings_format": panel.SETTINGS_FORMAT}
+    )
+    assert chosen.gym_steering == v1
+    assert "--gym-steering" not in panel.gym_arguments(old)
+    assert panel.gym_arguments(chosen)[-2:] == ["--gym-steering", v1]

@@ -124,8 +124,15 @@ class ObservationConfig:
     geometry_preview: Literal[
         "disabled", "zero_control_v1", "geometry_treatment_v1"
     ] = "disabled"
+    # What the race inputs say: race_v1 counts over the whole race; lap_v1 says where the
+    # car is in its lap, for maps of several laps (``lap_inputs.py``). The race clock is in
+    # both, for moving obstacles. Omitted (race_v1) in a config's summary, so older runs
+    # keep their identity.
+    race_inputs: Literal["race_v1", "lap_v1"] = "race_v1"
 
     def __post_init__(self) -> None:
+        if type(self.race_inputs) is not str or self.race_inputs not in {"race_v1", "lap_v1"}:
+            raise ConfigError("observation.race_inputs must be race_v1 or lap_v1")
         if type(self.acceleration_timebase) is not str or self.acceleration_timebase not in {
             "received_monotonic_v1", "race_time_v1"
         }:
@@ -152,6 +159,12 @@ class RewardConfig:
     invalid_reset: float
     control_jerk: float
     max_progress_delta_m: float
+    # At the finish, the rest of the line past where the car crossed is paid too, at this
+    # share of the progress pay (headless runs; 0: not, as before). Without it a race that
+    # finishes is paid up to its crossing point only, so on a wide finish the fastest laps
+    # were ranked partly by where they crossed (map 3: 0.144 s; review of 2026-12-04,
+    # item 7b). Omitted from a config's summary while 0, so older runs keep their identity.
+    finish_rest_of_line: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -630,6 +643,16 @@ def validate_config(config: ProjectConfig) -> None:
         errors.append("time and backward weights must be non-positive")
     if config.reward.max_progress_delta_m <= 0:
         errors.append("reward.max_progress_delta_m must be > 0")
+    if not 0.0 <= config.reward.finish_rest_of_line <= 1.0:
+        errors.append("reward.finish_rest_of_line must be from 0 to 1")
+    if config.reward.finish_rest_of_line > 0 and (
+        -config.reward.backward_per_m <= config.reward.progress_per_m
+    ):
+        # Else driving back and forth before the finish could earn pay.
+        errors.append(
+            "reward.finish_rest_of_line needs the backward charge per metre above the "
+            "progress pay per metre"
+        )
     if errors:
         raise ConfigError("; ".join(errors))
 
@@ -644,6 +667,12 @@ def config_summary(config: ProjectConfig) -> dict[str, Any]:
     if config.observation.geometry_preview == "disabled":
         # Omission preserves old configuration/continuation/evaluation identities exactly.
         result["observation"].pop("geometry_preview", None)
+    if config.reward.finish_rest_of_line == 0.0:
+        # Omission keeps every run made before the finish top-up existed as it was.
+        result["reward"].pop("finish_rest_of_line", None)
+    if config.observation.race_inputs == "race_v1":
+        # Omission keeps every run made before lap-relative inputs existed as it was.
+        result["observation"].pop("race_inputs", None)
     if config.observation.acceleration_timebase == "received_monotonic_v1":
         # Preserve every pre-timebase continuation identity without rewriting evidence.
         result["observation"].pop("acceleration_timebase", None)

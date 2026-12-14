@@ -193,7 +193,7 @@ def test_adding_a_map_takes_a_replay_or_the_players_pb(
     found = panel.usable_pb_replay(map_file)
     assert found is not None and found[0] == pb
     question = panel.pb_question(found[1])
-    assert "12.340 s" in question and "positions" in question
+    assert "(0:12.340)" in question and "positions" in question
     assert panel.track_add_command(str(map_file), str(pb))[-2:] == ["--lap", str(pb)]
 
 
@@ -262,7 +262,7 @@ def test_the_map_of_the_newest_pb_is_offered_with_that_pb(
     assert offer is not None and note == ""
     assert (offer.uid, offer.replay, round(offer.age_s)) == ("FreshUid", fresh, 1200)
     question = panel.newest_pb_question(offer)
-    assert "20 min ago" in question and "12.340 s" in question and "no game plugin" in question
+    assert "20 min ago" in question and "(0:12.340)" in question and "no game plugin" in question
     # The newest map not set up cannot be used: nothing older is offered in its place.
     pb("Respawned", "RespawnUid", 1, respawn_at=0)
     files["RespawnUid"] = tmp_path / "R.Map.Gbx"
@@ -319,5 +319,5 @@ def test_a_map_set_up_already_gets_a_new_line_from_the_players_pb(
         _start_track_add=lambda *args: started.append(args),
     )  # fmt: skip
     panel.ControlPanel.add_line_from_lap(fake)
-    assert "31.234 s" in asked[0] and "stays as it is" in asked[0]
+    assert "(0:31.234)" in asked[0] and "stays as it is" in asked[0]
     assert started == [(str(map_file), str(pb), "Fall 02 (PB line)", "fall-02-pb-2")]

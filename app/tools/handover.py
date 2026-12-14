@@ -514,6 +514,9 @@ class Handover:
             self.save()
             return None
         new = not (RUNS_ROOT / run / RUN_FILE).is_file()
+        # Saved as the step begins: the panel shows the league of the step under way from its
+        # record (handover_step_to_show), and a step's record was saved only as it ended.
+        self.save()
         how = f"from scratch for {left:g} minutes" if new else f"on for {left:.0f} more minutes"
         self.say(f"{STEP_LABELS[step]}: league '{run}' {how}")
         (RUNS_ROOT / run / STOP_FILE).unlink(missing_ok=True)

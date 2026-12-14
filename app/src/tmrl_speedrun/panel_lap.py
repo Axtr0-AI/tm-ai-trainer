@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
+import numpy as np
+
 from tmrl_speedrun.forever_monitor import DECISION_PERIOD_S
 from tmrl_speedrun.kill_blocks import read_line_points
 
@@ -107,6 +109,11 @@ def lap_speeds(points: Sequence[Point], period_s: float = DECISION_PERIOD_S) -> 
     if len(points) < 2:
         return [0.0] * len(points)
     raw = [math.dist(a, b) / period_s * 3.6 for a, b in pairwise(points)]
+    # A lap's last row is where the race ended: the finish, crossed partway through the last
+    # step (or the same place written once more). That step's time is not known, so the
+    # speed before it holds there; else the smoothing drags the line down at the finish.
+    if len(raw) > 1 and raw[-1] < raw[-2]:
+        raw[-1] = raw[-2]
     raw.insert(0, raw[0])
     half = SMOOTH_ROWS // 2
     smooth = []
@@ -171,3 +178,106 @@ def coloured_stretches(
             start, current = index - 1, step
     stretches.append((start, len(speeds) - 1, current))
     return stretches
+
+
+def race_time(seconds: float, digits: int = 3) -> str:
+    """A time as Trackmania writes it: minutes, then seconds and their fraction, so
+    0:15.471, 8:14.013, and past an hour 1:02:03.456. ``digits`` is the fraction's length;
+    the panel shows lap times so, while a gap between two times stays in seconds."""
+
+    scale = 10**digits
+    total = round(seconds * scale)
+    sign = "-" if total < 0 else ""
+    whole, fraction = divmod(abs(total), scale)
+    hours, rest = divmod(whole, 3600)
+    minutes, secs = divmod(rest, 60)
+    tail = f".{fraction:0{digits}d}" if digits > 0 else ""
+    if hours:
+        return f"{sign}{hours}:{minutes:02d}:{secs:02d}{tail}"
+    return f"{sign}{minutes}:{secs:02d}{tail}"
+
+
+# Where a lap leaves the map's line: further than this from it (seen from above) for at
+# least this long. On Hilly Descent (2026-11-29) the AI's slow cut at the start went up to
+# 29 m from the line for about 1.5 s; its laps on the line's own way stayed within 10 m.
+OFF_LINE_M = 15.0
+OFF_LINE_MIN_S = 0.5
+
+
+@dataclass(frozen=True, slots=True)
+class Departure:
+    """A stretch of a lap away from the map's line; the numbers are rows of the lap."""
+
+    start: int
+    end: int
+    worst: int
+    worst_m: float
+
+
+# Lap points measured against the line at once: a block of points times every segment of
+# the line, a few megabytes even for a 10-lap race (about 7,000 segments).
+DISTANCE_BLOCK = 256
+
+
+def line_distances(points: Sequence[Point], line: Sequence[Point]) -> list[float]:
+    """How far each point is from the line, seen from above (metres; heights are left out,
+    as the line is the lap the map was set up from and a jump flies over it).
+
+    Worked out with numpy, a block of points at a time, in 32-bit numbers around the line's
+    middle (under a millimetre off): done point by point in Python, a 10-lap race (Sanded
+    Scree, 10,631 points against 6,966) took the panel two minutes; this takes about one
+    second."""
+
+    if len(line) < 2:
+        return [0.0 for _ in points]
+    if not len(points):
+        return []
+    flat = np.asarray(line, dtype=np.float64)[:, [0, 2]]
+    middle = flat.mean(axis=0)
+    flat -= middle
+    a, d = flat[:-1], flat[1:] - flat[:-1]
+    lengths = (d * d).sum(axis=1)
+    usable = lengths > 0  # a segment of no length: t is 0, the distance to its point
+    inverse = np.where(usable, 1.0 / np.where(usable, lengths, 1.0), 0.0).astype(np.float32)
+    ax, az = a[:, 0].astype(np.float32), a[:, 1].astype(np.float32)
+    dx, dz = d[:, 0].astype(np.float32), d[:, 1].astype(np.float32)
+    where = np.asarray(points, dtype=np.float64)[:, [0, 2]] - middle
+    px, pz = where[:, 0].astype(np.float32), where[:, 1].astype(np.float32)
+    out = np.empty(len(where))
+    for first in range(0, len(where), DISTANCE_BLOCK):
+        rx = px[first : first + DISTANCE_BLOCK, None] - ax
+        rz = pz[first : first + DISTANCE_BLOCK, None] - az
+        t = np.clip((rx * dx + rz * dz) * inverse, 0.0, 1.0)
+        rx -= t * dx
+        rz -= t * dz
+        out[first : first + DISTANCE_BLOCK] = np.sqrt((rx * rx + rz * rz).min(axis=1))
+    return out.tolist()
+
+
+def line_departures(
+    lap: LapPicture,
+    line: Sequence[Point],
+    *,
+    off_m: float = OFF_LINE_M,
+    min_s: float = OFF_LINE_MIN_S,
+    distances: Sequence[float] | None = None,
+) -> list[Departure]:
+    """The stretches where the lap goes its own way, away from the map's line: a cut, or a
+    route of its own. Such a way may be faster or slower than the line's; a slower one is
+    where a kill block can close it (one that spares the line). ``distances``: the lap's
+    line_distances when the caller has them already."""
+
+    if distances is None:
+        distances = line_distances(lap.points, line)
+    found: list[Departure] = []
+    start: int | None = None
+    for index, distance in enumerate([*distances, 0.0]):
+        if distance > off_m and start is None:
+            start = index
+        elif distance <= off_m and start is not None:
+            end = index - 1
+            if (end - start + 1) * lap.period_s >= min_s:
+                worst = max(range(start, end + 1), key=lambda at: distances[at])
+                found.append(Departure(start, end, worst, distances[worst]))
+            start = None
+    return found

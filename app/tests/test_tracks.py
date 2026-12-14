@@ -17,7 +17,11 @@ from tmrl_speedrun.config import load_config
 from tmrl_speedrun.forever_training import RUN_FILE, write_run_config
 from tmrl_speedrun.progress import Centerline
 from tmrl_speedrun.protocol import map_uid_fingerprint
-from tmrl_speedrun.tickgym_environment import TickGymSettings, read_run_backend
+from tmrl_speedrun.tickgym_environment import (
+    DEFAULT_STEERING,
+    TickGymSettings,
+    read_run_backend,
+)
 from tmrl_speedrun.tracks import Track, TrackError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -365,9 +369,10 @@ def test_a_new_run_chooses_its_map_and_keeps_it(
 
     args = parser.parse_args(["train", "--run-name", "hill-1", "--track", "hill-climb"])
     assert tool.resolve_track(runs / "hill-1", args) == track
-    # A run on a track drives a headless gym on the track's map unless told otherwise.
+    # A run on a track drives a headless gym on the track's map unless told otherwise, with
+    # full-lock steering (a record written before it said nothing keeps the old mapping).
     assert tool.resolve_backend(runs / "hill-1", args, track) == TickGymSettings(
-        map_path=track.map_path
+        map_path=track.map_path, steering=DEFAULT_STEERING
     )
     live = parser.parse_args(["train", "--track", "hill-climb", "--backend", "live"])
     assert tool.resolve_backend(runs / "hill-1", live, track) is None
@@ -405,7 +410,9 @@ def test_a_new_run_chooses_its_map_and_keeps_it(
     spec = tool.create_league(runs / "hill-lg", league_args)
     assert len(spec.members) == 4 and spec.fresh
     assert tracks.read_run_track(runs / "hill-lg" / RUN_FILE) == "hill-climb"
-    assert read_run_backend(runs / "hill-lg" / RUN_FILE) == TickGymSettings(map_path=track.map_path)
+    assert read_run_backend(runs / "hill-lg" / RUN_FILE) == TickGymSettings(
+        map_path=track.map_path, steering=DEFAULT_STEERING
+    )
     configs = tool.load_league_configs(spec, track)
     assert {config.progress.centerline_path for config in configs.values()} == {track.centerline}
     assert {config.episode.timeout_s for config in configs.values()} == {150.0}

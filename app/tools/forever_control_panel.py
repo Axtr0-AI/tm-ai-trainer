@@ -29,6 +29,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -45,6 +46,8 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import Any, ClassVar
 
+import numpy as np
+
 try:  # smooth rounded shapes; without Pillow the panel falls back to plainer ones
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:  # pragma: no cover - depends on what is installed
@@ -59,11 +62,14 @@ from tmrl_speedrun import updates as trainer_updates
 from tmrl_speedrun.algorithms.iqn import SETTINGS_FILE as IQN_LEAGUE_SETTINGS_FILE
 from tmrl_speedrun.algorithms.method_names import SETTINGS_FILES as METHOD_SETTINGS_FILES
 from tmrl_speedrun.algorithms.ppo import SETTINGS_FILE as PPO_LEAGUE_SETTINGS_FILE
+from tmrl_speedrun.detour import DetourError, path_enters
+from tmrl_speedrun.detour import line_departures as lap_departures
 from tmrl_speedrun.forever_files import replace_file
 from tmrl_speedrun.forever_league import BOARD_RECORD_FILE as LEAGUE_BEST_FILE
 from tmrl_speedrun.forever_league import (
     EXIT_INTERRUPTED,
     SHARED_LEARNER_CONFIG,
+    fine_tune_too_long,
     read_league_spec,
     read_member_record,
     read_session_end,
@@ -112,20 +118,27 @@ from tmrl_speedrun.kill_blocks import (
 from tmrl_speedrun.networks import NETWORKS
 from tmrl_speedrun.panel_lap import (
     SPEED_STEPS,
+    Departure,
     LapPicture,
     coloured_stretches,
+    line_departures,
+    line_distances,
+    race_time,
     ramp_colour,
     read_lap,
 )
 from tmrl_speedrun.panel_queues import QueueView, scan_queues
 from tmrl_speedrun.panel_records import (
+    BRUTE_LABEL,
     LapFile,
     MapRecord,
     StepTracker,
     ago_words,
     champion_trend,
+    fastest_lap_from_start_s,
     fastest_single_lap_s,
     furthest_tile,
+    league_nonfinish_score_ms,
     map_records,
     read_furthest_record,
     scan_runs,
@@ -140,10 +153,14 @@ from tmrl_speedrun.replay_file import (
     recent_pb_replays,
 )
 from tmrl_speedrun.this_pc import ThisPC, launcher
+from tmrl_speedrun.tick_push import Sent, push_available, send_lap
+from tmrl_speedrun.tick_service import start_tick, tick_answers
 from tmrl_speedrun.tickgym_environment import (
     BACKEND_LIVE,
     BACKEND_TICKGYM,
     BEST_LAP_PATH_FILE,
+    DEFAULT_STEERING,
+    FULL_LOCK_STEERING,
     LIVE_GAMEPAD_STEERING,
     STEERING_MAPPINGS,
     TickGymSettings,
@@ -167,6 +184,14 @@ RUNS_ROOT = PROJECT_ROOT / "runs" / "forever"
 SETTINGS_FILE = RUNS_ROOT / "control-panel.json"
 ERROR_LOG = RUNS_ROOT / "control-panel-errors.log"
 TRAINER_SCRIPT = PROJECT_ROOT / "tools" / "train_forever.py"
+# Brute force (tools/brute_force.py): a search over the inputs of the map's best lap in
+# TICK, only while no training runs. Its records are kept apart from the AI's runs, and a
+# stop file in its folder ends whichever brute force is running.
+BRUTE_SCRIPT = PROJECT_ROOT / "tools" / "brute_force.py"
+BRUTE_ROOT = PROJECT_ROOT / "runs" / "brute"
+BRUTE_STOP_FILE = "stop"
+# Its exit codes for "TICK is in use" and "nothing to start from": it says why itself.
+BRUTE_NOT_STARTED = (3, 4)
 CONFIGS_DIR = PROJECT_ROOT / "configs"
 # Runs created before per-run configs were recorded used v1.
 LEGACY_CONFIG = "tmrl-train-qrsac-forever-v1.toml"
@@ -277,6 +302,20 @@ WM_QUIT = 0x0012
 HOTKEY_TOGGLE = 1
 HOTKEY_STOP = 2
 CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_CONSOLE = 0x00000010
+# The website link (PANEL_LINK): the footer button turns it on and off.
+LINK_SCRIPT_TAIL = "tools/panel_link.py"
+LINK_LOOK_EVERY_S = 5.0
+LINK_ON_TEXT = "Website link on"
+# TICK, the simulator headless runs drive in: how often the panel asks whether it answers,
+# and how long a TICK it opened may take to answer before it says so.
+TICK_LOOK_EVERY_S = 5.0
+TICK_START_GRACE_S = 90.0
+TICK_ON_TEXT = "TICK is running"
+TICK_OFF_TEXT = "TICK is off: start it"
+TICK_STARTING_TEXT = "TICK is starting ..."
+LINK_OFF_TEXT = "Turn on website link"
+LINK_STARTING_TEXT = "Website link starting ..."
 SETUP_COLUMNS = 3
 TESTS_SHOWN = 8  # finished tests listed on the Tests page, the newest first
 LAP_TEXT_MAX_BYTES = 2_000_000  # a lap's TICK input text is some tens of kB
@@ -299,9 +338,16 @@ NETWORK_LABELS = {
     **{name: _NETWORK_NAMES.get(name, name) for name in NETWORKS},
 }
 STEERING_LABELS = {
-    name: f"{name} (as the game)" if name == LIVE_GAMEPAD_STEERING else name
+    name: f"{name} (as the game, full lock reachable)"
+    if name == FULL_LOCK_STEERING
+    else f"{name} (as the game, older)"
+    if name == LIVE_GAMEPAD_STEERING
+    else name
     for name in STEERING_MAPPINGS
 }
+# Saved settings older than this kept live_gamepad_v1 as the default steering, not as a
+# choice: read, they take the new default (live_gamepad_v2).
+SETTINGS_FORMAT = 2
 DEFAULT_GYM_SEED = 1  # the trainer's own --gym-seed default
 DEFAULT_TESTERS = 2  # the trainer's own --learner-testers default
 
@@ -404,7 +450,9 @@ class PanelSettings:
     torch_threads: int | None = None  # CPU threads of a single run's learner
     gym_sight: str = SIGHT_AUTO
     gym_network: str = PLAIN_NETWORK
-    gym_steering: str = LIVE_GAMEPAD_STEERING
+    gym_steering: str = DEFAULT_STEERING
+    # Which panel wrote the settings (SETTINGS_FORMAT): older ones are read as such.
+    settings_format: int = SETTINGS_FORMAT
     gym_seed: int = DEFAULT_GYM_SEED
     learner_scouts: int = 0
     learner_practice: bool = False
@@ -534,7 +582,14 @@ class PanelSettings:
         if settings.gym_network not in NETWORK_LABELS:
             settings.gym_network = PLAIN_NETWORK
         if settings.gym_steering not in STEERING_LABELS:
-            settings.gym_steering = LIVE_GAMEPAD_STEERING
+            settings.gym_steering = DEFAULT_STEERING
+        old_format = raw.get("settings_format")
+        if (not isinstance(old_format, int) or old_format < 2) and (
+            settings.gym_steering == LIVE_GAMEPAD_STEERING
+        ):
+            # Saved when live_gamepad_v1 was the default, not chosen: the new default.
+            settings.gym_steering = DEFAULT_STEERING
+        settings.settings_format = SETTINGS_FORMAT
         if settings.new_run_recipe not in ("", *available):
             settings.new_run_recipe = ""
         if settings.new_run_method not in ("", *OWN_METHODS):
@@ -680,8 +735,10 @@ ADVANCED_SECTIONS: tuple[AdvancedSection, ...] = (
             AdvancedSetting(
                 "gym_steering", "headless", "Steering mapping",
                 "How the driver's steering becomes the game's 127 steering levels.",
-                "live_gamepad_v1 does what the game does with a gamepad, so laps match the "
-                "game. direct_v1 rounds to the nearest level.",
+                "live_gamepad_v2 does what the game does with a gamepad, so laps match the "
+                "game, and lets the driver reach full lock (level 127), which under "
+                "live_gamepad_v1 it never did. direct_v1 rounds to the nearest level. A run "
+                "keeps the mapping it was made with.",
                 control="menu",
             ),
             AdvancedSetting(
@@ -770,8 +827,11 @@ ADVANCED_SECTIONS: tuple[AdvancedSection, ...] = (
             ),
             AdvancedSetting(
                 "learner_practice", "gpu", "Practise from saved moments",
-                "The scouts start most races from a saved moment of their laps. Needs a scout.",
-                "Test laps still start from the real start.",
+                "Cars start some races from a saved moment of their own laps, most where their "
+                "laps lose time.",
+                "With detour scouts, the scouts start most of their races so. With none, every "
+                "car that does not test starts a quarter of its races so. Nothing is forced on "
+                "the AI, and test laps still start from the real start.",
                 control="check",
             ),
             AdvancedSetting(
@@ -1080,7 +1140,7 @@ def read_advanced(base: PanelSettings, texts: Mapping[str, Any]) -> PanelSetting
         raise ValueError("lidar is Auto, On or Off")
     if values.get("gym_network", PLAIN_NETWORK) not in NETWORK_LABELS:
         raise ValueError(f"the network is one of {', '.join(NETWORK_LABELS)}")
-    if values.get("gym_steering", LIVE_GAMEPAD_STEERING) not in STEERING_LABELS:
+    if values.get("gym_steering", DEFAULT_STEERING) not in STEERING_LABELS:
         raise ValueError(f"the steering mapping is one of {', '.join(STEERING_LABELS)}")
     recipe = values.get("new_run_recipe", "")
     if recipe and recipe not in forever_configs():
@@ -2151,7 +2211,7 @@ NO_LAP_QUESTION = (
 def pb_question(header: ReplayHeader) -> str:
     """What is asked when the game has saved a replay of the player's PB on the map."""
 
-    time_words = "" if header.time_ms is None else f" ({header.time_ms / 1000:.3f} s)"
+    time_words = "" if header.time_ms is None else f" ({race_time(header.time_ms / 1000)})"
     return (
         f"The game saved a replay of your personal best on this map{time_words}.\n\n"
         "Use it to show the AI the way round? Only the car's positions are kept: the AI is "
@@ -2159,6 +2219,92 @@ def pb_question(header: ReplayHeader) -> str:
         "A shortcut in your lap becomes part of that way.\n\n"
         "No: choose another lap, or none."
     )
+
+
+def recorded_lap_checkpoints(
+    map_file: Path,
+    positions: Any,
+    say: Callable[[str], None],
+    read: Callable[[Path], Any] | None = None,
+) -> Any:
+    """How many of the map's checkpoints a lap recorded in the game had taken at each of its
+    positions. The game's telemetry has no count, so it is found from the checkpoints'
+    triggers in a gym on the map (``read``: lap_recorder.read_checkpoints). All zero, and
+    said why, when they cannot be read or the lap's path does not go through every one: the
+    line then carries no marks, as lines from a recorded lap did before 2026-11-30."""
+
+    import numpy as np
+
+    from tmrl_speedrun.lap_recorder import read_checkpoints
+    from tmrl_speedrun.track_builder import checkpoint_counts
+
+    unmarked = np.zeros(len(positions), dtype=np.int64)
+    try:
+        checkpoints = (read or read_checkpoints)(map_file)
+    except Exception as exc:  # no TICK, or a map it cannot open: the line as before
+        say(f"The map's checkpoints could not be read ({exc}), so the line has no marks.")
+        return unmarked
+    if not checkpoints:
+        return unmarked
+    counts = checkpoint_counts(positions, checkpoints)
+    if counts is None:
+        say(
+            "Your lap's path does not go through every checkpoint of the map as TICK reads "
+            "them, so the line has no checkpoint marks: the AI may then be paid for going "
+            "round one."
+        )
+        return unmarked
+    many = len(checkpoints)
+    say(
+        f"Your lap went through the map's {many} checkpoint{'' if many == 1 else 's'}: the "
+        "line marks each one, so the AI is not paid for going round one."
+    )
+    return counts
+
+
+def recorded_race(
+    map_file: Path,
+    lap: Any,
+    say: Callable[[str], None],
+    read: Callable[[Path], Any] | None = None,
+) -> tuple[Any, Any]:
+    """The positions and checkpoint counts of the race a lap recorded in the game stands
+    for: the lap itself, or on a multi-lap map the whole race made from its lap 1 and the
+    start of lap 2 (track_builder.whole_race_from_one_lap; the owner, 2026-12-03: "i dont
+    really want to drive the entire thing")."""
+
+    from tmrl_speedrun.lap_recorder import read_checkpoints
+    from tmrl_speedrun.track_builder import whole_race_from_one_lap
+
+    laps = int(getattr(lap, "race_laps", 1) or 1)
+    lap_end, rejoin = getattr(lap, "lap_end", None), getattr(lap, "rejoin", None)
+    if laps <= 1 or lap_end is None or rejoin is None:
+        return lap.positions, recorded_lap_checkpoints(map_file, lap.positions, say, read)
+    try:
+        checkpoints = list((read or read_checkpoints)(map_file))
+    except Exception as exc:  # no TICK, or a map it cannot open: the line has no marks
+        say(f"The map's checkpoints could not be read ({exc}), so the line has no marks.")
+        checkpoints = []
+    positions, counts = whole_race_from_one_lap(
+        lap.positions, lap_end=lap_end, rejoin=rejoin, laps=laps, checkpoints=checkpoints
+    )
+    say(
+        f"This map has {laps} laps. The line is your lap 1, then for each further lap the "
+        "way you drove from the lap line back onto your lap, and your lap on from there."
+    )
+    many = len(checkpoints)
+    if many and not counts.any():
+        say(
+            "Your lap's path does not go through every checkpoint of the map as TICK reads "
+            "them, so the line has no checkpoint marks: the AI may then be paid for going "
+            "round one."
+        )
+    elif many:
+        say(
+            f"Your lap went through the map's {many} checkpoint{'' if many == 1 else 's'}: "
+            "the line marks each one on every lap, so the AI is not paid for going round one."
+        )
+    return positions, counts
 
 
 def usable_pb_replay(map_file: Path) -> tuple[Path, ReplayHeader] | None:
@@ -2221,7 +2367,8 @@ def newest_pb_offer(now: float | None = None) -> tuple[PbOffer | None, str]:
 def newest_pb_question(offer: PbOffer) -> str:
     """What is asked before the map of the newest PB is added with that PB."""
 
-    time_words = "" if offer.header.time_ms is None else f" ({offer.header.time_ms / 1000:.3f} s)"
+    time_ms = offer.header.time_ms
+    time_words = "" if time_ms is None else f" ({race_time(time_ms / 1000)})"
     return (
         f"Your newest personal best is on {offer.name}{time_words}, set "
         f"{ago_words(offer.age_s)} ago, and that map is not set up yet.\n\n"
@@ -2253,7 +2400,7 @@ LINE_TITLE = "New line for this map: use your PB?"
 def line_from_pb_question(map_name: str, header: ReplayHeader) -> str:
     """What is asked when the chosen map has a replay of the player's PB to make a line from."""
 
-    time_words = "" if header.time_ms is None else f" ({header.time_ms / 1000:.3f} s)"
+    time_words = "" if header.time_ms is None else f" ({race_time(header.time_ms / 1000)})"
     return (
         f"The game saved a replay of your personal best on {map_name}{time_words}.\n\n"
         "Make the reward line from it? The map's current line stays as it is for the runs "
@@ -2327,11 +2474,6 @@ def check_advanced_choices(settings: PanelSettings) -> None:
             raise ValueError(
                 f"with {cars} cars of which {testers} test, at most {cars - testers} can be "
                 "detour scouts; lower 'Detour scouts' on the Advanced tab"
-            )
-        if settings.learner_practice and not settings.learner_scouts:
-            raise ValueError(
-                "practice from saved moments needs at least one detour scout; set 'Detour "
-                "scouts' or untick the practice on the Advanced tab"
             )
         # The experimental settings (GPU leagues only).
         room = max(0, cars - testers - settings.learner_scouts)
@@ -2752,7 +2894,7 @@ def gym_arguments(settings: PanelSettings) -> list[str]:
         arguments.append("--gym-no-sight")
     if settings.gym_network != PLAIN_NETWORK:
         arguments += ["--gym-network", settings.gym_network]
-    if settings.gym_steering != LIVE_GAMEPAD_STEERING:
+    if settings.gym_steering != DEFAULT_STEERING:
         arguments += ["--gym-steering", settings.gym_steering]
     if settings.gym_seed != DEFAULT_GYM_SEED:
         arguments += ["--gym-seed", str(settings.gym_seed)]
@@ -2780,8 +2922,9 @@ def gpu_learner_arguments(settings: PanelSettings) -> list[str]:
         arguments += ["--learner-critic-warmup", str(settings.learner_critic_warmup)]
     if settings.learner_scouts:
         arguments += ["--learner-scouts", str(settings.learner_scouts)]
-        if settings.learner_practice:
-            arguments.append("--learner-practice")
+    if settings.learner_practice:
+        # With scouts, they practise; with none, every car that does not test.
+        arguments.append("--learner-practice")
     if settings.learner_start_tries > 0:
         arguments += ["--learner-start-tries", repr(float(settings.learner_start_tries))]
     if settings.learner_noise_scouts:
@@ -2928,12 +3071,23 @@ def pb_words(record: MapRecord) -> str:
 
     if record.pb_s is None:
         return "-"
-    text = f"{record.pb_s:.3f} s"
+    text = race_time(record.pb_s)
     return text if record.pb_source != "line" else f"{text} (line's lap)"
 
 
 # The first words of IQN + SAC's own lines (tools/handover.py), which come on its stderr.
 HANDOVER_LINE_MARKS = ("IQN + SAC", "[step ")
+# The brute force's own lines (tools/brute_force.py) are its news, not errors, except these.
+BRUTE_LINE_MARK = "Brute force"
+BRUTE_ERROR_MARKS = ("Brute force not started", "Brute force ended")
+
+
+def is_error_line(text: str) -> bool:
+    """Whether a line on a session's stderr is shown as an error in the log."""
+
+    if text.startswith(HANDOVER_LINE_MARKS):
+        return False
+    return not text.startswith(BRUTE_LINE_MARK) or text.startswith(BRUTE_ERROR_MARKS)
 
 
 def handover_step_to_show(run_name: str) -> str | None:
@@ -3210,6 +3364,10 @@ def advanced_changes(settings: PanelSettings) -> list[str]:
                     settings.learner_scouts,
                 ),
                 (
+                    "practice from saved moments of the AI's own laps",
+                    settings.learner_practice and not settings.learner_scouts,
+                ),
+                (
                     f"random start pedals on {settings.learner_start_tries:.0%} of laps",
                     settings.learner_start_tries > 0,
                 ),
@@ -3240,7 +3398,7 @@ def advanced_changes(settings: PanelSettings) -> list[str]:
                 (f"the {settings.gym_network} network", settings.gym_network != PLAIN_NETWORK),
                 (
                     f"steering {settings.gym_steering}",
-                    settings.gym_steering != LIVE_GAMEPAD_STEERING,
+                    settings.gym_steering != DEFAULT_STEERING,
                 ),
                 (f"race seed {settings.gym_seed}", settings.gym_seed != DEFAULT_GYM_SEED),
             )
@@ -3437,12 +3595,14 @@ def beep(kind: str) -> None:
         winsound.MessageBeep(winsound.MB_OK if kind == "start" else winsound.MB_ICONASTERISK)
 
 
-def trainer_script(words: Sequence[str], folder: Callable[[], str]) -> Path | None:
-    """The train_forever.py a process runs, as a full path: as its command line names it,
-    from the folder it was started in (``folder``) when that is not a full path. ``None``
-    when that folder cannot be read."""
+def trainer_script(
+    words: Sequence[str], folder: Callable[[], str], name: str = "train_forever.py"
+) -> Path | None:
+    """The train_forever.py (or other program ``name``) a process runs, as a full path: as
+    its command line names it, from the folder it was started in (``folder``) when that is
+    not a full path. ``None`` when that folder cannot be read."""
 
-    named = next((word for word in words if word.endswith("train_forever.py")), None)
+    named = next((word for word in words if word.endswith(name)), None)
     if named is None:
         return None
     path = Path(named)
@@ -3454,31 +3614,32 @@ def trainer_script(words: Sequence[str], folder: Callable[[], str]) -> Path | No
         return None
 
 
-def is_this_trainer(script: Path | None) -> bool:
-    """Whether ``script`` is this folder's tools/train_forever.py (TRAINER_SCRIPT), and not
-    the trainer of another copy of the project on the same PC."""
+def is_this_trainer(script: Path | None, mine: Path = TRAINER_SCRIPT) -> bool:
+    """Whether ``script`` is this folder's tools/train_forever.py (TRAINER_SCRIPT, or the
+    program ``mine``), and not the one of another copy of the project on the same PC."""
 
     if script is None:
         return False
     try:
-        return os.path.samefile(script, TRAINER_SCRIPT)
+        return os.path.samefile(script, mine)
     except OSError:  # one of them is gone or cannot be read: compare the paths
         try:
-            mine, theirs = TRAINER_SCRIPT.resolve(), script.resolve()
+            ours, theirs = mine.resolve(), script.resolve()
         except (OSError, RuntimeError):
-            mine, theirs = TRAINER_SCRIPT.absolute(), script.absolute()
-        return os.path.normcase(str(mine)) == os.path.normcase(str(theirs))
+            ours, theirs = mine.absolute(), script.absolute()
+        return os.path.normcase(str(ours)) == os.path.normcase(str(theirs))
 
 
 @dataclass(frozen=True)
 class TrainerProcess:
-    """A train_forever.py train or play session running on this PC."""
+    """A train_forever.py train or play session running on this PC, or a brute force."""
 
     pid: int
-    kind: str  # "train" or "play"
+    kind: str  # "train", "play" or "brute" (tools/brute_force.py)
     run: str
-    script: Path | None  # the train_forever.py it runs; None when that cannot be told
+    script: Path | None  # the program it runs; None when that cannot be told
     own: bool  # this folder's trainer (is_this_trainer)
+    map_uid: str = ""  # a brute force's map
 
     def copy_words(self) -> str:
         """Where the other copy is, for a message."""
@@ -3488,10 +3649,23 @@ class TrainerProcess:
         return str(self.script.parent.parent)
 
 
+def doing_words(kind: str | None) -> str:
+    """What a session of ``kind`` is doing, for a message."""
+
+    return {"train": "training", "brute": "brute forcing"}.get(kind or "", "playing the champion")
+
+
+def _flag(words: Sequence[str], flag: str) -> str:
+    if flag in words and words.index(flag) + 1 < len(words):
+        return words[words.index(flag) + 1]
+    return ""
+
+
 def find_trainer_processes() -> list[TrainerProcess]:
-    """Every train_forever.py train/play session on this PC, from any launcher and any
-    copy of the project; each says whether it is this folder's (``own``). The cars of a
-    league are left out: the league's controller is the session."""
+    """Every train_forever.py train/play session and every brute force (tools/
+    brute_force.py run) on this PC, from any launcher and any copy of the project; each
+    says whether it is this folder's (``own``). The cars of a league are left out: the
+    league's controller is the session."""
 
     try:
         import psutil
@@ -3505,13 +3679,20 @@ def find_trainer_processes() -> list[TrainerProcess]:
             if process.info["pid"] == own or not name.startswith("python"):
                 continue
             words = [str(word) for word in process.info["cmdline"] or []]
+            if any(word.endswith("brute_force.py") for word in words) and "run" in words:
+                script = trainer_script(words, process.cwd, "brute_force.py")
+                found.append(
+                    TrainerProcess(
+                        int(process.info["pid"]), "brute", _flag(words, "--run-name") or "main",
+                        script, is_this_trainer(script, BRUTE_SCRIPT), _flag(words, "--map-uid"),
+                    )
+                )  # fmt: skip
+                continue
             if not any(word.endswith("train_forever.py") for word in words):
                 continue
             if "--league" in words:
                 continue  # a league's car; its controller is the session
-            run = "main"
-            if "--run-name" in words and words.index("--run-name") + 1 < len(words):
-                run = words[words.index("--run-name") + 1]
+            run = _flag(words, "--run-name") or "main"
             for kind in ("train", "play"):
                 if kind in words:
                     script = trainer_script(words, process.cwd)
@@ -3534,10 +3715,91 @@ def find_driver_processes() -> list[tuple[int, str, str]]:
     return [(found.pid, found.kind, found.run) for found in find_trainer_processes()]
 
 
+def is_link_helper(name: str, words: Sequence[str]) -> bool:
+    """Whether a program is the website link: PANEL_LINK's tools/panel_link.py, from any
+    copy of the trainer."""
+
+    return str(name).lower().startswith("python") and any(
+        str(word).replace("\\", "/").endswith(LINK_SCRIPT_TAIL) for word in words
+    )
+
+
+def find_link_helpers() -> list[int]:
+    """The process ids of the website link on this PC: each tools/panel_link.py helper and
+    the PANEL_LINK window that runs it (left alone, that window waits for a key once the
+    helper ends). Empty when there is none, or without psutil."""
+
+    try:
+        import psutil
+    except ImportError:
+        return []
+    found: set[int] = set()
+    for process in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if not is_link_helper(process.info["name"] or "", process.info["cmdline"] or []):
+                continue
+            found.add(int(process.info["pid"]))
+            parent = process.parent()
+            if parent is not None and "panel_link" in " ".join(parent.cmdline()).lower():
+                found.add(int(parent.pid))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return sorted(found)
+
+
+def end_link_helpers(pids: Sequence[int]) -> None:
+    """End the website link's programs (``find_link_helpers``, looked up just before)."""
+
+    try:
+        import psutil
+    except ImportError:
+        return
+    for pid in pids:
+        with contextlib.suppress(psutil.Error):
+            psutil.Process(pid).kill()
+
+
+def start_link_helper(root: Path = PROJECT_ROOT) -> str | None:
+    """Open the website link's window: PANEL_LINK.cmd on Windows, panel_link.sh in a
+    terminal on Linux (as the starter's "Link this PC to the website" does). What went
+    wrong, in words, or ``None`` when the window opened."""
+
+    if os.name == "nt":
+        if not (root / "PANEL_LINK.cmd").is_file():
+            return f"PANEL_LINK.cmd is not in {root}."
+        cmd = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "cmd.exe"
+        subprocess.Popen(
+            [str(cmd), "/d", "/c", r".\PANEL_LINK.cmd"], cwd=root,
+            creationflags=CREATE_NEW_CONSOLE,
+        )  # fmt: skip
+        return None
+    if not (root / "panel_link.sh").is_file():
+        return f"panel_link.sh is not in {root}."
+    for name, option in (
+        ("x-terminal-emulator", "-e"),
+        ("gnome-terminal", "--"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("xterm", "-e"),
+    ):
+        terminal = shutil.which(name)
+        if terminal:
+            # Fixed words: the window stays until a key is pressed, so an error can be read.
+            script = 'bash panel_link.sh; echo; read -r -n 1 -s -p "Press a key to close."'
+            subprocess.Popen(
+                [terminal, option, "bash", "-c", script], cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )  # fmt: skip
+            return None
+    return "no terminal program was found. In a terminal in this folder, run: bash panel_link.sh"
+
+
 def other_copy_words(process: TrainerProcess) -> str:
     """What the panel says about a session of another copy of the trainer."""
 
-    doing = "training" if process.kind == "train" else "playing the champion of"
+    doing = {"train": "training", "brute": "brute forcing a lap of"}.get(
+        process.kind, "playing the champion of"
+    )
     return (
         f"another copy of the trainer is {doing} run '{process.run}' on this PC (from "
         f"{process.copy_words()}). It is not this panel's: Stop here does not reach it, so "
@@ -3545,12 +3807,37 @@ def other_copy_words(process: TrainerProcess) -> str:
     )
 
 
+def member_nonfinish_ms(run_root: Path, status: dict[str, Any]) -> int | None:
+    """What a test lap that does not finish scores in a league, from its cars' own
+    status.json (``nonfinish_score_ms``); None when no car says. The cars are the ones the
+    league's status lists, else the folders named ``<league>-m<n>``."""
+
+    return league_nonfinish_score_ms(run_root, status)
+
+
+class LeagueRunMonitor(RunMonitor):
+    """The panel's RunMonitor. A league's status.json does not say what a test lap that
+    does not finish scores; its cars' status files do (990 s on G - Sanded Scree's ten
+    laps). Read without it, every champion slower than the usual 120 s looked as if it
+    never finished, and the panel said "no champion test yet" over a 7:23 champion
+    (2026-12-04). The cars' score fills the gap before the tests are read."""
+
+    def _poll_status(self) -> bool:
+        changed = super()._poll_status()
+        status = self.status
+        if changed and isinstance(status, dict) and "nonfinish_score_ms" not in status:
+            score = member_nonfinish_ms(self.run_root, status)
+            if score is not None:
+                status["nonfinish_score_ms"] = score
+        return changed
+
+
 def read_run_monitor(run_root: Path) -> RunMonitor:
     """A run's monitor with everything its files hold read, and the series the dashboard
     draws worked out: the slow part of opening a run, done off the window's thread
     (ControlPanel._load_monitor). Nothing here touches the window."""
 
-    monitor = RunMonitor(run_root)
+    monitor = LeagueRunMonitor(run_root)
     monitor.poll()
     monitor.rolling_mean(20)  # also the finished laps and the critics' series
     return monitor
@@ -3564,15 +3851,30 @@ OUTSIDE_GRACE_S = 600.0
 def outside_run_to_show(external: list[tuple[int, str, str]], shown: str) -> str | None:
     """The training run to put on screen in place of ``shown``: one that was started
     outside the panel (a queue of leagues, a command) while the run on screen is not
-    training. None when the run on screen is itself training, or nothing else is."""
+    training. None when the run on screen is itself training, or nothing else is.
 
-    training = [run for _pid, kind, run in external if kind == "train"]
-    if not training or shown in training:
+    An IQN + SAC run trains its first steps in leagues of their own and its own folder is
+    empty until the last one, so it stands for the league of the step it is at."""
+
+    training = list(dict.fromkeys(run for _pid, kind, run in external if kind == "train"))
+    steps = {run: handover_step_to_show(run) for run in training}
+    if shown in steps.values() or (shown in steps and steps[shown] is None):
         return None
-    run = training[0]
-    if not valid_run_name(run) or not (RUNS_ROOT / run / RUN_FILE).is_file():
-        return None  # not created yet: the next look finds it
-    return run
+    for run in [shown, *training] if shown in steps else training:
+        league = steps[run] or run
+        if valid_run_name(league) and (RUNS_ROOT / league / RUN_FILE).is_file():
+            return league
+    return None  # not created yet: the next look finds it
+
+
+def whole_run_of(external: list[tuple[int, str, str]], shown: str) -> str | None:
+    """The IQN + SAC run in training, started outside the panel, whose step's league is the
+    one on screen (``shown``); None when there is none."""
+
+    for run in dict.fromkeys(run for _pid, kind, run in external if kind == "train"):
+        if run != shown and handover_step_to_show(run) == shown:
+            return run
+    return None
 
 
 def iqn_settings_file(run_name: str, origin: str, settings: PanelSettings) -> Path | None:
@@ -4128,6 +4430,110 @@ def keep_panel_log_line(line: str, path: Path | None = None) -> None:
         pass
 
 
+def brute_status(root: Path | None = None) -> dict[str, Any]:
+    """The status of the brute force that wrote last (tools/brute_force.py's status.json
+    in runs/brute/<map uid>/), or {} when there is none."""
+
+    root = BRUTE_ROOT if root is None else root
+    found: list[tuple[float, dict[str, Any]]] = []
+    try:
+        files = list(root.glob("*/status.json"))
+    except OSError:
+        return {}
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            changed = path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            found.append((changed, data))
+    return max(found, key=lambda pair: pair[0])[1] if found else {}
+
+
+def brute_status_words(status: dict[str, Any] | None = None) -> str:
+    """What the status pill says while a brute force runs: its best so far."""
+
+    status = brute_status() if status is None else status
+    best, start = status.get("best_ms"), status.get("start_ms")
+    if not status.get("running") or not isinstance(best, int) or not isinstance(start, int):
+        return "starting"
+    gained = (start - best) / 1000
+    if gained <= 0:
+        # TICK's own brute force times laps to fractions of a millisecond.
+        start_exact, best_exact = status.get("start_score_ms"), status.get("best_score_ms")
+        if (
+            isinstance(start_exact, int | float)
+            and isinstance(best_exact, int | float)
+            and start_exact - best_exact >= 0.005
+        ):
+            return f"{race_time(best / 1000)}, {start_exact - best_exact:.2f} ms found"
+        return f"{race_time(best / 1000)}, no gain yet"
+    return f"{race_time(best / 1000)}, {gained:.3f} s found"
+
+
+def auto_status_words(status: dict[str, Any]) -> str:
+    """What the status pill says while Auto TAS runs: its step, and the best so far."""
+
+    number, steps = status.get("auto_step_number"), status.get("auto_steps")
+    step = f"step {number}/{steps}" if isinstance(number, int) and isinstance(steps, int) else ""
+    words = brute_status_words(status)
+    return f"{step}, {words}" if step else words
+
+
+@dataclass(frozen=True, slots=True)
+class BoardTiming:
+    """A league champion's time as its board keeps it, when it was timed on fresh starts
+    (starts no test chose it on): the honest time, which the hero tile shows."""
+
+    seconds: float
+    laps: int | None
+    spread_s: float | None
+
+    def words(self) -> str:
+        laps = f"{self.laps} fresh starts" if self.laps else "fresh starts"
+        spread = f" ± {self.spread_s:.2f} s" if self.spread_s is not None else ""
+        return f"timed on {laps}{spread}"
+
+
+_board_cache: dict[Path, tuple[float, BoardTiming | None]] = {}
+
+
+def board_timing(run_root: Path) -> BoardTiming | None:
+    """The league board's champion time when it was timed on fresh starts and finishes
+    every lap; ``None`` otherwise (no league, an older board, or a champion that does not
+    finish). Read again only when the file changes."""
+
+    path = run_root / LEAGUE_BEST_FILE
+    try:
+        stamp = path.stat().st_mtime
+    except OSError:
+        return None
+    cached = _board_cache.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    timing: BoardTiming | None = None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = None
+    if (
+        isinstance(record, dict)
+        and record.get("timed_on_fresh_starts")
+        and record.get("finished_all", True)
+        and isinstance(record.get("time_ms"), (int, float))
+    ):
+        laps = record.get("timing_laps")
+        spread = record.get("timing_spread_ms")
+        timing = BoardTiming(
+            seconds=float(record["time_ms"]) / 1000,
+            laps=int(laps) if isinstance(laps, int) and not isinstance(laps, bool) else None,
+            spread_s=float(spread) / 1000 if isinstance(spread, (int, float)) else None,
+        )
+    _board_cache[path] = (stamp, timing)
+    return timing
+
+
 def no_champion_note(finishes: tuple[int, int] | None) -> str:
     """What to say in place of a champion's time: a champion is timed only once a driver
     finishes every lap of a test. ``finishes`` is (laps finished, laps driven) in the
@@ -4585,6 +4991,9 @@ class LapView(tk.Canvas):
         self.lap: LapPicture | None = None
         self.line: list[tuple[float, float, float]] = []
         self.blocks: tuple[KillBlock, ...] = ()
+        self.pb_s: float | None = None  # the PB the run on screen is measured against
+        self.off_line: list[float] = []  # each row's distance from the line
+        self.departures: list[Departure] = []
         self._placed: list[tuple[float, float]] = []
         self.bind("<Configure>", lambda _event: self.redraw())
         self.bind("<Motion>", self._on_motion)
@@ -4595,9 +5004,29 @@ class LapView(tk.Canvas):
         lap: LapPicture | None,
         line: Sequence[tuple[float, float, float]],
         blocks: Sequence[KillBlock] = (),
+        pb_s: float | None = None,
     ) -> None:
         self.lap, self.line, self.blocks = lap, list(line), tuple(blocks)
+        self.pb_s = pb_s
+        known = lap is not None and len(self.line) >= 2
+        self.off_line = line_distances(lap.points, self.line) if known else []  # type: ignore[union-attr]
+        self.departures = (
+            line_departures(lap, self.line, distances=self.off_line) if known else []  # type: ignore[arg-type]
+        )
         self.redraw()
+
+    def departure_note(self) -> str:
+        """One line on where the lap leaves the map's line, or "" where it keeps to it."""
+
+        lap = self.lap
+        if lap is None or not self.departures:
+            return ""
+        note = "dashed: off the map's line"
+        if self.pb_s is not None and lap.seconds > self.pb_s:
+            # Slower than the player on a way of its own: the case a kill block on that way
+            # (sparing the line) fixed on Hilly Descent and City Hopping.
+            note += f"; slower than your PB ({race_time(self.pb_s)}): a kill block may help"
+        return note
 
     def _label(self, x: float, y: float, text: str, *, bold: bool = False) -> None:
         """Words on the map, on a patch of the background so the lines do not cross them."""
@@ -4671,6 +5100,27 @@ class LapView(tk.Canvas):
                 fill=ramp_colour((step + 0.5) / SPEED_STEPS), width=4, capstyle="round",
                 joinstyle="round",
             )  # fmt: skip
+        for away in self.departures:
+            # Where the lap leaves the map's line: dashed over the coloured line, and when.
+            self.create_line(
+                *[value for point in placed[away.start : away.end + 1] for value in point],
+                fill=INK, width=2, dash=(5, 4),
+            )  # fmt: skip
+            x, y = placed[away.worst]
+            self._label(
+                x + 10, y + 12,
+                f"off the line {race_time(away.start * lap.period_s, 1)}-"
+                f"{race_time(away.end * lap.period_s, 1)}, "
+                f"{away.worst_m:.0f} m",
+            )  # fmt: skip
+        note = self.departure_note()
+        if note:
+            words = self.create_text(
+                18, 36, anchor="nw", text=note, fill=WARNING, font=(FONT, 9), width=width - 36
+            )
+            _left, upper, _right, lower = self.bbox(words)
+            if lower - upper > 20:  # wrapped onto a second line: the short note only
+                self.itemconfigure(words, text="dashed: off the map's line")
         start_x, start_y = placed[0]
         end_x, end_y = placed[-1]
         self.create_oval(
@@ -4704,7 +5154,7 @@ class LapView(tk.Canvas):
         )  # fmt: skip
         facts = self.create_text(
             width - 18, bar_y, anchor="e", fill=INK_2, font=(FONT, 9),
-            text=f"{lap.seconds:.2f} s  ·  {lap.length_m:,.0f} m driven",
+            text=f"{race_time(lap.seconds, 2)}  ·  {lap.length_m:,.0f} m driven",
         )  # fmt: skip
         if self.bbox(facts)[0] < bar_left + bar_width + 90:
             self.delete(facts)  # a narrow picture has room for the scale only
@@ -4723,7 +5173,12 @@ class LapView(tk.Canvas):
         if (x - event.x) ** 2 + (y - event.y) ** 2 > 30**2:
             return
         self.create_oval(x - 7, y - 7, x + 7, y + 7, outline=INK, width=2, tags="hover")
-        lines = [f"{index * lap.period_s:.2f} s into the lap", f"{lap.speeds_kmh[index]:.0f} km/h"]
+        lines = [
+            f"{race_time(index * lap.period_s, 2)} into the lap",
+            f"{lap.speeds_kmh[index]:.0f} km/h",
+        ]
+        if index < len(self.off_line):
+            lines.append(f"{self.off_line[index]:.0f} m from the map's line")
         box_width = max(len(line) for line in lines) * 7 + 24
         box_height = 17 * len(lines) + 12
         width, height = self.winfo_width(), self.winfo_height()
@@ -5013,19 +5468,25 @@ class StatusPill(tk.Canvas):
         self._shown: tuple[str, str, str] | None = None
         self._pictures: list[Any] = []
 
-    def set(self, label: str, detail: str, color: str) -> None:
+    def set(self, label: str, detail: str, color: str) -> bool:
+        """Show the state; whether the pill's width changed (it grows to fit its words)."""
+
         if (label, detail, color) == self._shown:
-            return
+            return False
         self._shown = (label, detail, color)
+        words = tkfont.Font(family=FONT_BOLD, size=10).measure(label) + 8
+        words += tkfont.Font(family=FONT, size=9).measure(detail) if detail else 0
+        width = max(self.WIDTH, 36 + words + 18)
+        grew = width != int(self.cget("width"))
+        if grew:
+            self.configure(width=width)
         self.delete("all")
         middle = self.HEIGHT / 2
-        back = rounded_image(self.WIDTH, self.HEIGHT, self.HEIGHT // 2, SURFACE, PAGE, border=GRID)
+        back = rounded_image(width, self.HEIGHT, self.HEIGHT // 2, SURFACE, PAGE, border=GRID)
         light = dot_image(color, SURFACE)
         self._pictures = [back, light]
         if back is None:
-            rounded_rect(
-                self, 1, 1, self.WIDTH - 1, self.HEIGHT - 1, 16, fill=SURFACE, outline=GRID
-            )
+            rounded_rect(self, 1, 1, width - 1, self.HEIGHT - 1, 16, fill=SURFACE, outline=GRID)
         else:
             self.create_image(0, 0, anchor="nw", image=back)
         if light is None:
@@ -5039,6 +5500,7 @@ class StatusPill(tk.Canvas):
             self.bbox(text)[2] + 8, middle - 1, anchor="w", text=detail, fill=MUTED,
             font=(FONT, 9),
         )  # fmt: skip
+        return grew
 
 
 class RoundButton(tk.Canvas):
@@ -5289,14 +5751,42 @@ def fit_menu(menu: tk.OptionMenu, options: Sequence[str], minimum: int = 10) -> 
 
 
 def seconds(value: float | None, digits: int = 2) -> str:
-    return "-" if value is None else f"{value:.{digits}f} s"
+    return "-" if value is None else race_time(value, digits)
 
 
 def lap_shown(lap: LapFile) -> str:
     """A kept lap on the Maps page: its time, or for a run that did not finish how far it
     got ("63% of the lap, checkpoint 5")."""
 
-    return lap.progress or f"{lap.seconds:.3f} s"
+    return lap.progress or race_time(lap.seconds)
+
+
+def tick_revision_name(lap: LapFile) -> str:
+    """What a lap sent to TICK (Send to TICK) is called there."""
+
+    if lap.progress:
+        head = f"AI furthest run ({lap.progress})"
+    elif lap.source == BRUTE_LABEL:
+        head = f"Brute force {lap.seconds:.3f} s (not the AI)"
+    else:
+        head = f"AI {lap.seconds:.3f} s, {lap.source}"
+    return f"{head}, run {lap.run}" if lap.run else head
+
+
+def record_map_file(record: MapRecord) -> Path | None:
+    """A file of a Maps page map that TICK can open: its track's map file, or the copy the
+    project keeps in runs/maps/."""
+
+    for track_id in record.track_ids:
+        track = find_track(track_id)
+        if track is None:
+            continue
+        kept = PROJECT_ROOT / "runs" / "maps" / f"{track.map_uid}.Map.Gbx"
+        for path in (track.map_path, kept):
+            with contextlib.suppress(OSError):
+                if path and Path(path).is_file():
+                    return Path(path)
+    return None
 
 
 def duration(value_s: float | None) -> str:
@@ -5486,12 +5976,17 @@ class KillBlockWindow:
         styled_button(left, "Move on the map", self.move_on_map).pack(
             fill="x", padx=16, pady=(0, 6)
         )
+        styled_button(left, "Add on the AI's detour", self.add_on_detour).pack(
+            fill="x", padx=16, pady=(0, 6)
+        )
         styled_button(left, "Remove", self.remove).pack(fill="x", padx=16, pady=(0, 6))
         tk.Label(
             left,
             text="'Add at the car' puts a block where your car is in the game, lying along "
             "the way it faces. 'Add on the map' needs no game: click a spot on the map "
-            "picture, and the block sits on the road there, along it.",
+            "picture, and the block sits on the road there, along it. 'Add on the AI's "
+            "detour' puts one where the AI's fastest lap leaves the map's line, clear of "
+            "the line.",
             bg=SURFACE, fg=MUTED, font=(FONT, 9), wraplength=200, justify="left",
         ).pack(anchor="w", padx=16, pady=(2, 14))  # fmt: skip
 
@@ -5715,6 +6210,58 @@ class KillBlockWindow:
         self.canvas.configure(cursor="crosshair")
         self.say(f"Click on the map picture where '{self.blocks[self.selected].name}' should go.")
 
+    def add_on_detour(self) -> None:
+        """A block where the AI's fastest lap (of the run on screen) leaves the map's line,
+        as large as fits clear of the line (detour.line_departures): the first such stretch
+        that no block closes yet."""
+
+        if len(self.blocks) >= MAX_KILL_BLOCKS:
+            self.say(f"A map can have at most {MAX_KILL_BLOCKS} kill blocks.", error=True)
+            return
+        if not self.apply():
+            return
+        if len(self.line) < 2 or len(self.ai_path) < 40:
+            self.say(
+                "This needs the map's line and a finished lap by the AI of the run on screen "
+                "(choose the run on this map in Settings).",
+                error=True,
+            )
+            return
+        points, line = np.asarray(self.ai_path, dtype=float), np.asarray(self.line, dtype=float)
+        try:
+            found = lap_departures(points, line, name=next_block_name(self.blocks))
+        except DetourError as exc:
+            self.say(str(exc), error=True)
+            return
+        if not found:
+            self.say(
+                "The AI's fastest lap keeps to the map's line: no stretch of it is over 15 m "
+                "from the line, so there is no detour to close."
+            )
+            return
+        for away in found:
+            stretch = points[away.start : away.end + 1]
+            if any(path_enters(block, stretch) for block in self.blocks):
+                continue  # a block closes this one already
+            if away.block is None:
+                self.say(
+                    f"The AI's lap is {away.describe()}, but no block fits there clear of the "
+                    "line. Place one by hand with 'Add on the map' if you want it closed.",
+                    error=True,
+                )
+                return
+            block = away.block
+            self.blocks.append(block)
+            self.selected = len(self.blocks) - 1
+            self._refresh()
+            self.say(
+                f"Added '{block.name}' where the AI's lap is {away.describe()}: "
+                f"{block.length_m:g} x {block.width_m:g} m, clear of the line. Keep it only if "
+                "that way is slower than yours: press Save, then Stop and Start training."
+            )
+            return
+        self.say("Every stretch where the AI's lap leaves the line has a block on it already.")
+
     def _on_map_click(self, event: Any) -> None:
         mode, self.placing = self.placing, None
         if mode is None or self.view is None:
@@ -5821,9 +6368,10 @@ class ControlPanel:
         self.run_name = self.settings.run_name
         self.run_root = RUNS_ROOT / self.run_name
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._sending_to_tick = False  # a Send to TICK on its way (Maps page)
         # The run on screen's files, read in full on a worker thread first (_load_monitor):
         # the run being read and the run wanted on screen, while a read is under way.
-        self.monitor = RunMonitor(self.run_root)
+        self.monitor = LeagueRunMonitor(self.run_root)
         self._monitor_reading: Path | None = None
         self._monitor_wanted: Path | None = None
         self._load_monitor()
@@ -5880,6 +6428,20 @@ class ControlPanel:
         self._update_looking = False  # the website is being asked right now
         self._update_problem_said = False  # a failed look is mentioned once, not daily
         self._next_update_check = 0.0
+        # The website link (PANEL_LINK): its programs as last seen (None: not looked yet),
+        # and a count that a click raises so an older look cannot undo what it did.
+        self._link_pids: list[int] | None = None
+        self._link_looking = False
+        self._link_generation = 0
+        self._next_link_look = 0.0
+        self._link_shown = ""
+        # TICK: whether it answered at the last look (None: not looked yet), and when the
+        # panel last opened it.
+        self._tick_up: bool | None = None
+        self._tick_looking = False
+        self._next_tick_look = 0.0
+        self._tick_opened_at: float | None = None
+        self._tick_shown = ""
         self._build()
         self._start_hotkeys()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -5899,8 +6461,20 @@ class ControlPanel:
         self.footer.pack(side="bottom", fill="x", padx=20, pady=(6, 10))
         self.hotkey_hint = tk.Label(self.footer, text="", bg=PAGE, fg=INK_2, font=(FONT, 9))
         self.hotkey_hint.pack(side="left")
+        # Whether TICK answers; while it does not, a click opens it.
+        self.tick_button = RoundButton(
+            self.footer, "Looking for TICK ...", self.open_tick, RAISED, fg=INK_2, size=9,
+            pad_x=12, pad_y=4,
+        )  # fmt: skip
+        self.tick_button.pack(side="left", padx=(14, 0))
         self.pb_hint = tk.Label(self.footer, text="", bg=PAGE, fg=MUTED, font=(FONT, 9))
         self.pb_hint.pack(side="right")
+        # The website link: shows whether it is on, and turns it on (or off) with a click.
+        self.link_button = RoundButton(
+            self.footer, LINK_OFF_TEXT, self.toggle_website_link, RAISED, fg=INK_2, size=9,
+            pad_x=12, pad_y=4,
+        )  # fmt: skip
+        self.link_button.pack(side="right", padx=(0, 10))  # the charts button goes left of it
         self.charts_button = RoundButton(
             self.footer, "Show learning charts", self.toggle_learning_charts, RAISED,
             fg=INK_2, size=9, pad_x=12, pad_y=4,
@@ -5950,11 +6524,14 @@ class ControlPanel:
         names = tk.Frame(bar, bg=PAGE)
         names.pack(side="left", padx=(12, 28))
         self.app_names = names
-        tk.Label(names, text="Trackmania AI", bg=PAGE, fg=INK, font=(FONT_BOLD, 16)).pack(
-            anchor="w"
+        self.app_title = tk.Label(
+            names, text="Trackmania AI", bg=PAGE, fg=INK, font=(FONT_BOLD, 16)
         )
+        self.app_title.pack(anchor="w")
         self.subtitle = tk.Label(names, text="", bg=PAGE, fg=MUTED, font=(FONT, 9))
         self.subtitle.pack(anchor="w")
+        self._subtitle_text = ""  # all of it; the label may show it ended early
+        self._subtitle_fit: str | None = None  # a fit of the subtitle waiting to run
         tabs = tk.Frame(bar, bg=PAGE)
         tabs.pack(side="left")
         self.tab_widgets: dict[str, RoundButton] = {}
@@ -5976,7 +6553,12 @@ class ControlPanel:
         self.start_button = styled_button(buttons, "Start training", self.start_training, BLUE)
         self.stop_button = styled_button(buttons, "Stop", self.request_stop)
         self.play_button = styled_button(buttons, "Play champion", self.start_play)
-        for button in (self.start_button, self.stop_button, self.play_button):
+        self.brute_button = styled_button(buttons, "Brute force", self.start_brute_force)
+        self.auto_button = styled_button(buttons, "Auto TAS", self.start_auto_tas)
+        for button in (
+            self.start_button, self.stop_button, self.play_button, self.brute_button,
+            self.auto_button,
+        ):  # fmt: skip
             button.pack(side="right", padx=(8, 0))
         self.pill = StatusPill(bar)
         self.pill.pack(side="right", padx=(0, 14))
@@ -5987,22 +6569,60 @@ class ControlPanel:
 
     def _fit_app_bar(self) -> None:
         """Make the tabs smaller while the app bar does not fit the window, and roomy again
-        once it would fit with them roomy."""
+        once it would fit with them roomy; then end the subtitle early if it still does not
+        fit, so the status and the buttons keep their room."""
 
         width = self.app_bar.winfo_width()
         if width <= 1 or not getattr(self, "tab_widgets", None):
             return
-        needed = self.app_bar.winfo_reqwidth()
+        # As wide as the bar would be with all of the subtitle shown.
+        needed = self.app_bar.winfo_reqwidth() - self.app_names.winfo_reqwidth()
+        needed += max(self.app_title.winfo_reqwidth(), self._subtitle_width(self._subtitle_text))
         if self._tight_tabs:
             needed += self._tabs_width(False) - self._tabs_width(True)
         tight = needed > width
-        if tight == self._tight_tabs:
+        if tight != self._tight_tabs:
+            self._tight_tabs = tight
+            size, pad_x, gap = self.TAB_LOOKS[tight]
+            for tab in self.tab_widgets.values():
+                tab.resize(size=size, pad_x=pad_x)
+            self.app_names.pack_configure(padx=(12, gap))
+        # A moment later, once the bar has taken the tabs' new size.
+        if self._subtitle_fit is not None:
+            self.root.after_cancel(self._subtitle_fit)
+        self._subtitle_fit = self.root.after(60, self._fit_subtitle)
+
+    def _subtitle_width(self, text: str) -> int:
+        label = self.subtitle
+        font = tkfont.Font(font=label.cget("font"))
+        return font.measure(text) + label.winfo_reqwidth() - font.measure(label.cget("text"))
+
+    def _fit_subtitle(self) -> None:
+        """Show all of the subtitle where the bar has room for it, else as much of its start
+        as fits, ended with "…"."""
+
+        self._subtitle_fit = None
+        width = self.app_bar.winfo_width()
+        if width <= 1:
             return
-        self._tight_tabs = tight
-        size, pad_x, gap = self.TAB_LOOKS[tight]
-        for tab in self.tab_widgets.values():
-            tab.resize(size=size, pad_x=pad_x)
-        self.app_names.pack_configure(padx=(12, gap))
+        label = self.subtitle
+        shown, full = label.cget("text"), self._subtitle_text
+        others = self.app_bar.winfo_reqwidth() - self.app_names.winfo_reqwidth()
+        room = width - others
+        text = full
+        if self._subtitle_width(full) > room:
+            font = tkfont.Font(font=label.cget("font"))
+            room -= self._subtitle_width("")
+            low, high = 0, len(full)
+            while low < high:  # the longest start of it that fits with "…"
+                middle = (low + high + 1) // 2
+                if font.measure(full[:middle].rstrip(" ·") + "…") <= room:
+                    low = middle
+                else:
+                    high = middle - 1
+            text = full[:low].rstrip(" ·") + "…" if low else ""
+        if text != shown:
+            label.configure(text=text)
 
     def _tabs_width(self, tight: bool) -> int:
         size, pad_x, gap = self.TAB_LOOKS[tight]
@@ -6086,7 +6706,7 @@ class ControlPanel:
         names = [
             ("Training laps", BLUE),
             ("Recent average", CYAN),
-            ("Best training lap", GOOD),
+            ("Fastest lap", GOOD),
             ("Training speed", VIOLET),
             ("Champion tests", ORANGE),
             ("Learning", WARNING),
@@ -6115,7 +6735,7 @@ class ControlPanel:
             charts,
             title="Lap times",
             subtitle="band: most training laps   line: the middle lap   lower is faster",
-            y_format=lambda value: f"{value:.2f} s",
+            y_format=lambda value: race_time(value, 2),
             x_label=lambda value: f"Training lap {value:,.0f}",
             empty_text="Lap times appear here after the first finished training lap.",
             focus=True,
@@ -6124,7 +6744,7 @@ class ControlPanel:
             charts,
             title="Champion tests",
             subtitle="test-lap average per block",
-            y_format=lambda value: f"{value:.2f} s",
+            y_format=lambda value: race_time(value, 2),
             x_label=lambda value: f"Test block {value:,.0f}",
             empty_text="The first test runs after the set number of training laps.",
             focus=True,
@@ -6160,7 +6780,7 @@ class ControlPanel:
             title="Speed along the fastest lap",
             subtitle="by seconds into the lap   the dips are its corners",
             y_format=lambda value: f"{value:.0f} km/h",
-            x_label=lambda value: f"{value:.2f} s into the lap",
+            x_label=lambda value: f"{race_time(value, 2)} into the lap",
             empty_text="The speed of the fastest lap appears here once a lap is finished.",
         )
         self.lap_view = LapView(charts)
@@ -6211,6 +6831,7 @@ class ControlPanel:
             stamp(lap_path),
             track_id,
             stamp(TRACKS_ROOT / track_id / "track.json"),
+            self._shown_pb(),
         )
         if seen == self._lap_seen:
             return
@@ -6218,7 +6839,10 @@ class ControlPanel:
         track = find_track(track_id)
         line = read_line_points(PROJECT_ROOT / track.centerline) if track is not None else []
         lap = read_lap(lap_path)
-        self.lap_view.set_data(lap, line, () if track is None else track.kill_blocks)
+        self.lap_view.set_data(
+            lap, line, () if track is None else track.kill_blocks,
+            self._shown_pb(),
+        )  # fmt: skip
         self.speed_chart.set_data(
             [] if lap is None else [Series("Fastest lap", ORANGE, lap.speed_trace())]
         )
@@ -6325,7 +6949,9 @@ class ControlPanel:
             "Fastest on each map",
             "The best the AI has done on every map, over all the runs and test leagues kept "
             "on this PC. Champion: the average of its test laps. Headless runs' laps are from "
-            "the simulator and are not checked in the real game.",
+            "the simulator and are not checked in the real game. Brute force is not the AI: "
+            "a search over the inputs of the map's best lap (the Brute force and Auto TAS "
+            "buttons), kept apart from the AI's times.",
         )
         body = self.maps_page.body
         if not isinstance(records, list):
@@ -6358,9 +6984,10 @@ class ControlPanel:
             rows.append(
                 [
                     record.name,
-                    "-" if champion is None else f"{champion.champion_s:.3f} s",
-                    "-" if single is None else f"{single:.3f} s",
-                    "-" if record.tuned is None else f"{record.tuned.tuned_s:.3f} s",
+                    "-" if champion is None else race_time(champion.champion_s),
+                    "-" if single is None else race_time(single),
+                    "-" if record.tuned is None else race_time(record.tuned.tuned_s),
+                    "-" if record.brute is None else race_time(record.brute.seconds),
                     "-" if record.pb_s is None else pb_words(record),
                     against,
                     ("no run yet" if champion is None else champion.label, INK_2),
@@ -6372,11 +6999,11 @@ class ControlPanel:
         self._table(
             frame,
             [
-                "Map", "AI champion", "Fastest single lap", "After fine-tune", "Your PB",
-                "AI against you", "Champion's run", "Runs",
+                "Map", "AI champion", "Fastest single lap", "After fine-tune", "Brute force",
+                "Your PB", "AI against you", "Champion's run", "Runs",
             ],
             rows,
-            weights=(3, 2, 2, 2, 2, 3, 4, 1),
+            weights=(3, 2, 2, 2, 2, 2, 3, 4, 1),
         ).pack(fill="x", padx=16, pady=14)  # fmt: skip
         self._lap_inputs_card(body, records)
 
@@ -6388,12 +7015,13 @@ class ControlPanel:
         tk.Label(
             frame,
             text="The steering, gas and brake of the fastest lap the AI drove on each map, as "
-            "TICK input text: the fastest training lap, a champion's own lap from the start, "
+            "TICK input text: the fastest lap any car drove from the start, a champion's own lap, "
             "or a fine-tuned champion's, whichever was fastest (From says which). Copy inputs "
             "puts them on the clipboard: paste them into TICK's input editor to watch the lap "
             "or drive against it. The first line sets the race seed the lap was driven with. "
             "On a map where no car has finished yet, the furthest run is offered instead: the "
-            "race that got furthest, which did not finish. These are simulator laps.",
+            "race that got furthest, which did not finish. A map's brute-force best is listed "
+            "on a line of its own. These are simulator laps.",
             bg=SURFACE, fg=MUTED, font=(FONT, 9), wraplength=1200, justify="left",
         ).pack(anchor="w", padx=16, pady=(2, 4))  # fmt: skip
         self.lap_copy_note = tk.Label(frame, text="", bg=SURFACE, fg=GOOD, font=(FONT, 10))
@@ -6404,6 +7032,14 @@ class ControlPanel:
             for record in records
             if record.fastest_inputs or record.furthest_run
         ]
+        # The brute force's best, under the AI's lap of its map: not the AI's.
+        for record in records:
+            if record.brute is not None:
+                at = next(
+                    (index + 1 for index, (other, _lap) in enumerate(laps) if other is record),
+                    len(laps),
+                )
+                laps.insert(at, (record, record.brute))
         if not laps:
             tk.Label(
                 frame, text="No lap's inputs are kept yet: a headless run keeps its fastest lap's.",
@@ -6430,8 +7066,9 @@ class ControlPanel:
                 row=row, column=1, sticky="w", padx=(0, 26), pady=6
             )
             tk.Label(
-                grid, text=f"{lap.source}, run {lap.run}", bg=SURFACE, fg=INK_2, font=(FONT, 10)
-            ).grid(row=row, column=2, sticky="w", padx=(0, 26), pady=6)
+                grid, text=f"{lap.source}, run {lap.run}" if lap.run else lap.source,
+                bg=SURFACE, fg=INK_2, font=(FONT, 10),
+            ).grid(row=row, column=2, sticky="w", padx=(0, 26), pady=6)  # fmt: skip
             buttons = tk.Frame(grid, bg=SURFACE)
             buttons.grid(row=row, column=3, sticky="e", pady=4)
             styled_button(
@@ -6441,6 +7078,11 @@ class ControlPanel:
             styled_button(buttons, "Show file", lambda lap=lap: self.show_lap_file(lap)).pack(
                 side="left", padx=(8, 0)
             )
+            if push_available():  # tickgym 1.2 and TICK 3.5: the lap goes straight into TICK
+                styled_button(
+                    buttons, "Send to TICK",
+                    lambda lap=lap, record=record: self.send_lap_to_tick(lap, record),
+                ).pack(side="left", padx=(8, 0))  # fmt: skip
 
     def copy_lap_inputs(self, lap: LapFile, map_name: str) -> None:
         """Put a lap's inputs (TICK input text) on the clipboard."""
@@ -6456,12 +7098,50 @@ class ControlPanel:
         self.root.clipboard_append(text)
         self.root.update_idletasks()
         lines = sum(1 for line in text.splitlines() if line.strip() and not line.startswith("#"))
-        what = f"the {lap.seconds:.3f} s lap" if not lap.progress else f"the {lap.source}"
+        what = f"the {race_time(lap.seconds)} lap" if not lap.progress else f"the {lap.source}"
         self.lap_copy_note.configure(
             text=f"Copied {what} on {map_name} ({lines} lines). Paste it into TICK's input "
             "editor.",
             fg=GOOD,
         )
+
+    def send_lap_to_tick(self, lap: LapFile, record: MapRecord) -> None:
+        """Add a lap to the inputs open in TICK, to watch it there (tickgym 1.2, TICK 3.5).
+        Opening the map in TICK takes a moment, so it runs beside the window."""
+
+        what = f"the {race_time(lap.seconds)} lap" if not lap.progress else f"the {lap.source}"
+        map_file = record_map_file(record)
+        if map_file is None:
+            self._lap_note(f"Not sent: no file of the map {record.name} was found.", CRITICAL)
+            return
+        if self._sending_to_tick:
+            self._lap_note("A lap is already on its way to TICK: wait for it.", CRITICAL)
+            return
+        self._sending_to_tick = True
+        self._lap_note(f"Sending {what} on {record.name} to TICK ...", INK_2)
+        name = tick_revision_name(lap)
+
+        def work() -> None:
+            try:
+                sent = send_lap(map_file, lap.path, name=name, map_name=record.name)
+            except Exception as exc:  # the note says so; the panel carries on
+                sent = Sent(False, f"{type(exc).__name__}: {exc}")
+            self.events.put(("sent_to_tick", (sent, what, record.name)))
+
+        threading.Thread(target=work, name="panel-send-to-tick", daemon=True).start()
+
+    def _on_sent_to_tick(self, sent: Sent, what: str, map_name: str) -> None:
+        self._sending_to_tick = False
+        if sent.ok:
+            self._lap_note(f"Sent {what} on {map_name}: {sent.words}.", GOOD)
+        else:
+            self._lap_note(f"{what[0].upper()}{what[1:]} was not sent: {sent.words}.", CRITICAL)
+
+    def _lap_note(self, text: str, color: str) -> None:
+        note = getattr(self, "lap_copy_note", None)
+        if note is not None:
+            with contextlib.suppress(tk.TclError):  # the Maps page was drawn again
+                note.configure(text=text, fg=color)
 
     def show_lap_file(self, lap: LapFile) -> None:
         """Show a lap's inputs file in the file manager."""
@@ -6561,9 +7241,9 @@ class ControlPanel:
         rows = [
             [
                 entry.name,
-                "-" if entry.usual_s is None else f"{entry.usual_s:.3f} s",
+                "-" if entry.usual_s is None else race_time(entry.usual_s),
                 entry.finished or "-",
-                "-" if entry.board_s is None else f"{entry.board_s:.3f} s",
+                "-" if entry.board_s is None else race_time(entry.board_s),
                 (entry.state, states.get(entry.state, INK_2)),
                 (entry.note, INK_2),
             ]
@@ -6788,10 +7468,12 @@ class ControlPanel:
         _row, line = self._settings_setting(
             "stop", "Fine-tune the champion when it stops improving",
             "Leagues only: after this many minutes of a session without a faster champion, "
-            "the league stops and the champion's lap time is fine-tuned instead.",
+            "the league stops and the champion's lap time is fine-tuned instead. Only on "
+            "maps whose races take a minute or less; on longer ones training goes on.",
             "Fine-tuning trains the champion on its lap time alone (tools/auto_polish.py). On "
             "two of the tested maps it took 0.1 to 0.15 s off the champion's lap; on a third "
-            "it gained nothing. Other kinds of run train on as before.",
+            "it gained nothing. On a 7-minute race it cannot tell a better driver from luck, "
+            "so a league there trains on instead. Other kinds of run train on as before.",
             keys=("polish_when_stalled", "polish_stall_minutes"), check="polish_when_stalled",
         )  # fmt: skip
         self._unit(line, "minutes")
@@ -7719,10 +8401,8 @@ class ControlPanel:
                     fold, section.key, setting
                 )
         self._build_recipe_fold(folds, len(ADVANCED_SECTIONS))
-        self._practice_check = self._advanced_rows["learner_practice"].name
         for variable in self.advanced_form.values():
             variable.trace_add("write", self._mark_advanced_changes)
-        self.advanced_form["learner_scouts"].trace_add("write", self._shade_practice)
 
     def _setting_line(
         self, master: tk.Misc, label: str, short: str, more: str = "", *,
@@ -8240,15 +8920,6 @@ class ControlPanel:
         )
         self._append_log(f"Recipe saved: configs/{path.name} (from {self.recipe_base.get()}).")
 
-    def _shade_practice(self, *_args: Any) -> None:
-        """Practice needs a scout: its box is greyed out while there is none."""
-
-        try:
-            scouts = int(str(self.advanced_form["learner_scouts"].get()).strip())
-        except ValueError:
-            scouts = 0
-        self._practice_check.configure(state="normal" if scouts > 0 else "disabled")
-
     def _load_advanced_form(self, settings: PanelSettings | None = None) -> None:
         current = settings or self.settings
         self._advanced_backend = current.new_run_backend  # the recipe menus depend on it
@@ -8278,7 +8949,7 @@ class ControlPanel:
             elif name == "gym_network":
                 value = key_of(NETWORK_LABELS, value, PLAIN_NETWORK)
             elif name == "gym_steering":
-                value = key_of(STEERING_LABELS, value, LIVE_GAMEPAD_STEERING)
+                value = key_of(STEERING_LABELS, value, DEFAULT_STEERING)
             elif name == "new_run_recipe" and value == RECIPE_AUTO_LABEL:
                 value = ""
             texts[name] = value
@@ -8304,7 +8975,6 @@ class ControlPanel:
                 fold.frame.grid()
             else:
                 fold.frame.grid_remove()
-        self._shade_practice()
         # IQN is offered for a GPU league only, and hides the network row while chosen.
         self._fill_method_menu()
         self._show_method_rows()
@@ -8379,7 +9049,7 @@ class ControlPanel:
     def _switch_run(self, run_name: str) -> None:
         self.run_name = run_name
         self.run_root = RUNS_ROOT / run_name
-        self.monitor = RunMonitor(self.run_root)
+        self.monitor = LeagueRunMonitor(self.run_root)
         self._load_monitor()
         self._steps = StepTracker()
         self._lap_seen = None
@@ -8468,7 +9138,9 @@ class ControlPanel:
             return
         if self._outside is None:
             return
-        if any(kind == "train" and name == self.run_name for _pid, kind, name in self.external):
+        if any(
+            kind == "train" and name == self.run_name for _pid, kind, name in self.external
+        ) or whole_run_of(self.external, self.run_name):
             self._outside_seen = now
         elif now - self._outside_seen > OUTSIDE_GRACE_S:
             self._leave_outside_run("the session started outside this panel has ended")
@@ -8664,14 +9336,14 @@ class ControlPanel:
             text = "Global hotkeys are off (Settings tab)."
         self.hotkey_hint.configure(text=text)
         self.pb_hint.configure(
-            text=f"Your PB {self._shown_pb():.3f} s  ·  times use the training timer, "
+            text=f"Your PB {race_time(self._shown_pb())}  ·  times use the training timer, "
             "not official PBs"
         )
         config_name, _origin = run_config(self.run_name, new_run_config_name(self.settings))
         short = config_name.removeprefix("tmrl-train-qrsac-").removesuffix(".toml")
         map_name = track_labels().get(self._shown_track(), self._shown_track())
-        self.subtitle.configure(
-            text=f"Control Panel  ·  {map_name}  ·  run {self.run_name}  ·  {short}"
+        self._subtitle_text = (
+            f"Control Panel  ·  {map_name}  ·  run {self.run_name}  ·  {short}"
             + (
                 f"  ·  league of {league_size(self.run_name)} cars"
                 if league_size(self.run_name)
@@ -8681,6 +9353,7 @@ class ControlPanel:
             )
             + ("" if self._outside is None else "  ·  started outside this panel")
         )
+        self.subtitle.configure(text=self._subtitle_text)
         # A longer or shorter subtitle can make the bar too wide, or roomy enough again.
         self.root.after_idle(self._fit_app_bar)
 
@@ -8719,6 +9392,10 @@ class ControlPanel:
         if self.child is not None and self.child.poll() is None:
             return True, self.child_kind, self.child_run or self.run_name
         if self.external:
+            # Stop is for an IQN + SAC run as a whole, not for the step on screen.
+            whole = whole_run_of(self.external, self.run_name)
+            if whole is not None:
+                return True, "train", whole
             # Prefer the session of the run on screen when several are running.
             for _pid, kind, run in self.external:
                 if run == self.run_name:
@@ -8944,9 +9621,15 @@ class ControlPanel:
         )
         self._capture, self._capture_uid = capture, uid
         capture.start()
+        laps = recorder.race_laps
         self._say_about_map(
             f"New map: {name}. Restart the race and drive one full lap down the middle of "
             "the road (any speed, no respawns). Its reward line is made from that lap."
+            if laps == 1
+            else f"New map: {name}, a race of {laps} laps. Restart the race and drive one "
+            "lap down the middle of the road (any speed, no respawns), then keep going into "
+            "lap 2 for a moment, until you are back on the road you started on. Its reward "
+            f"line is that lap, repeated for all {laps} laps."
         )
 
     def _stop_capture(self) -> None:
@@ -8957,7 +9640,8 @@ class ControlPanel:
     def _on_lap_recorded(self, uid: str, map_file: Path, name: str, lap: Any) -> None:
         self._stop_capture()
         self._append_log(
-            f"Lap recorded ({lap.time_ms / 1000:.3f} s). Building the reward line for {name} ..."
+            f"Lap recorded ({race_time(lap.time_ms / 1000)}). Building the reward line for "
+            f"{name} ..."
         )
         threading.Thread(
             target=self._build_track_from_lap, args=(uid, map_file, name, lap), daemon=True
@@ -8971,12 +9655,22 @@ class ControlPanel:
 
         lines: list[str] = []
         try:
+            # The game's telemetry has no checkpoint count: it is found from where the lap
+            # went through the map's checkpoints (all zero if that cannot be done). On a
+            # multi-lap map the race is made from the one lap.
+            positions, counts = recorded_race(map_file, lap, lines.append)
+            laps = int(getattr(lap, "race_laps", 1) or 1)
+            if laps > 1:
+                lines.append(
+                    f"Its reference time is your lap times {laps} "
+                    f"({race_time(laps * lap.time_ms / 1000, 1)}), an estimate: laps after "
+                    "the first start at speed."
+                )
             trace = LapTrace(
                 map_uid=uid,
-                positions=lap.positions,
-                # The game's checkpoint counter is not the gym's, so the line carries none.
-                checkpoints=np.zeros(len(lap.positions), dtype=np.int64),
-                finish_ms=int(lap.time_ms),
+                positions=np.asarray(positions, dtype=np.float64),
+                checkpoints=np.asarray(counts, dtype=np.int64),
+                finish_ms=int(lap.time_ms) * laps,
             )
             track = add_track_from_trace(
                 trace,
@@ -8987,6 +9681,7 @@ class ControlPanel:
                 name=name,
                 downloaded=KEPT_MAPS_ROOT in map_file.parents,
                 finish_zone=self._capture_finish,
+                strict_checkpoints=True,  # the player's own lap: every checkpoint counts
                 log=lines.append,
             )
             self.events.put(("track_built", (True, lines, track.id)))
@@ -9010,10 +9705,54 @@ class ControlPanel:
         laps = self.settings.play_laps
         self._spawn("play", ["--laps", str(laps if laps > 0 else 100_000)])
 
-    def _spawn(self, kind: str, arguments: list[str]) -> None:
+    def start_brute_force(self) -> None:
+        """Brute force the best lap on the chosen run's map (tools/brute_force.py), while
+        nothing trains: it starts from the fastest lap on the map whose inputs are kept."""
+
+        self._act_on_the_chosen_run()
+        track = find_track(self.settings.track)
+        if track is None or not track.map_uid:
+            self._append_log(
+                "Brute force needs a map: choose a run of a map in Settings first.", error=True
+            )
+            return
+        (BRUTE_ROOT / BRUTE_STOP_FILE).unlink(missing_ok=True)
+        self._spawn("brute", ["--map-uid", track.map_uid], script=BRUTE_SCRIPT, command_word="run")
+
+    def start_auto_tas(self) -> None:
+        """Every TAS step in turn on the chosen run's map, from the AI's lap (tools/auto_tas.py,
+        through tools/brute_force.py run --auto), while nothing trains: TICK's brute force,
+        the input beam, the driven beam, path following, and TICK's brute force again."""
+
+        self._act_on_the_chosen_run()
+        track = find_track(self.settings.track)
+        if track is None or not track.map_uid:
+            self._append_log(
+                "Auto TAS needs a map: choose a run of a map in Settings first.", error=True
+            )
+            return
+        (BRUTE_ROOT / BRUTE_STOP_FILE).unlink(missing_ok=True)
+        self._spawn(
+            "brute", ["--map-uid", track.map_uid, "--auto"], script=BRUTE_SCRIPT,
+            command_word="run",
+            starting="Starting Auto TAS: TICK's brute force from the AI's lap, the input beam, "
+            "the driven beam, path following and a last brute force, about five hours in all "
+            "(Stop keeps what was found). TICK must be running; the game window is not needed. "
+            "What it finds is kept as the map's brute-force time, apart from the AI's.",
+        )  # fmt: skip
+
+    def _spawn(
+        self,
+        kind: str,
+        arguments: list[str],
+        *,
+        script: Path = TRAINER_SCRIPT,
+        command_word: str = "",
+        starting: str = "",
+    ) -> None:
         running, running_kind, _run = self._running()
         if running:
-            doing = "training" if running_kind == "train" else "playing the champion"
+            doing = doing_words(running_kind)
             self._append_log(f"Already {doing}.")
             return
         if self._update_state in ("working", "done"):
@@ -9033,12 +9772,24 @@ class ControlPanel:
                 error=True,
             )
             return
+        if (kind == "brute" or self._headless()) and self._tick_missing(
+            "the brute force" if kind == "brute" else "this run"
+        ):
+            return
         # A lap being recorded holds the game's only telemetry connection.
         self._stop_capture()
         python = trainer_python()
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
-        self.run_root.mkdir(parents=True, exist_ok=True)
-        command = [str(python), "-u", str(TRAINER_SCRIPT), kind, "--run-name", self.run_name]
+        if kind != "brute":
+            self.run_root.mkdir(parents=True, exist_ok=True)
+        command = [
+            str(python),
+            "-u",
+            str(script),
+            command_word or kind,
+            "--run-name",
+            self.run_name,
+        ]
         try:
             self.child = subprocess.Popen(
                 command + arguments,
@@ -9061,7 +9812,11 @@ class ControlPanel:
         threading.Thread(target=self._read_stderr, args=(self.child,), daemon=True).start()
         what = "training" if kind == "train" else "champion play"
         self._append_log(
-            f"Starting the league's {league_size(self.run_name) or self.settings.league_cars} "
+            starting
+            or "Starting the brute force ... TICK must be running; the game window is not "
+            "needed. What it finds is kept as the map's brute-force time, apart from the AI's."
+            if starting or kind == "brute"
+            else f"Starting the league's {league_size(self.run_name) or self.settings.league_cars} "
             "cars ... TICK must be running; the game window is not needed."
             if kind == "train"
             and (
@@ -9098,9 +9853,12 @@ class ControlPanel:
             else:
                 self._append_log("Nothing is running.")
             return
-        stop_root = RUNS_ROOT / (run or self.run_name)
+        # A brute force has its own stop file, apart from the runs.
+        brute = _kind == "brute"
+        stop_root = BRUTE_ROOT if brute else RUNS_ROOT / (run or self.run_name)
         stop_root.mkdir(parents=True, exist_ok=True)
-        (stop_root / STOP_FILE).write_text(datetime.now().isoformat() + "\n", encoding="utf-8")
+        stop_file = stop_root / (BRUTE_STOP_FILE if brute else STOP_FILE)
+        stop_file.write_text(datetime.now().isoformat() + "\n", encoding="utf-8")
         self.stop_requested_at = time.monotonic()
         self._append_log("Stop requested: releasing controls and saving ...")
         self._refresh_status()
@@ -9129,7 +9887,8 @@ class ControlPanel:
         if self.child is not None and self.child.poll() is None:
             if not messagebox.askyesno(
                 "Stop and close?",
-                "Training (or champion play) started from this window is still running.\n\n"
+                "Training (or champion play, or a brute force) started from this window is "
+                "still running.\n\n"
                 "Stop it safely and close the panel?",
                 parent=self.root,
             ):
@@ -9179,8 +9938,9 @@ class ControlPanel:
                     self._on_hotkey(int(payload))
                 elif kind == "stderr":
                     text = str(payload)
-                    # IQN + SAC's own lines say how its steps go: they are not errors.
-                    self._append_log(text, error=not text.startswith(HANDOVER_LINE_MARKS))
+                    # IQN + SAC's and the brute force's own lines say how they go: they
+                    # are not errors.
+                    self._append_log(text, error=is_error_line(text))
                 elif kind == "track_added":
                     self._on_track_added(*payload)
                 elif kind == "capture_status":
@@ -9193,6 +9953,8 @@ class ControlPanel:
                 elif kind == "car_pose":
                     callback, result = payload
                     callback(result)
+                elif kind == "sent_to_tick":
+                    self._on_sent_to_tick(*payload)
                 elif kind == "maps_read":
                     self._scanning.discard("maps")
                     self._show_maps(payload)
@@ -9208,6 +9970,14 @@ class ControlPanel:
                     self._on_update_done(*payload)
                 elif kind == "monitor_read":
                     self._on_monitor_read(*payload)
+                elif kind == "link_seen":
+                    generation, pids = payload
+                    self._link_looking = False
+                    if generation == self._link_generation:
+                        self._link_pids = list(pids)
+                elif kind == "tick_seen":
+                    self._tick_looking = False
+                    self._take_tick_state(bool(payload))
         except queue.Empty:
             pass
         now = time.monotonic()
@@ -9223,8 +9993,14 @@ class ControlPanel:
             self.child_exit = self.child.returncode
             if self._outside is None and self.child_run and self.run_name != self.child_run:
                 self._switch_run(self.child_run)  # back from a step of IQN + SAC
-            what = "Training" if self.child_kind == "train" else "Champion play"
-            if self.child_exit == 0:
+            what = {"train": "Training", "brute": "Brute force"}.get(
+                self.child_kind or "", "Champion play"
+            )
+            if self.child_kind == "brute" and self.child_exit in BRUTE_NOT_STARTED:
+                pass  # it said why itself
+            elif self.child_kind == "brute" and self.child_exit == 0:
+                self._scan_page("maps", force=True)  # the map's brute-force time
+            elif self.child_exit == 0:
                 self._append_log(f"{what} finished.")
             elif self.child_kind == "train" and self.child_exit == EXIT_INTERRUPTED:
                 # Too little disk space, or a frozen learner it ended (train_forever.py).
@@ -9277,7 +10053,169 @@ class ControlPanel:
             self._next_map_poll = now + 2.0
             self._follow_game_map()
             self._sync_kill_blocks()
+        if now >= self._next_link_look and not self._link_looking:
+            self._next_link_look = now + LINK_LOOK_EVERY_S
+            self._look_for_link()
+        self._show_link_state()
+        if now >= self._next_tick_look and not self._tick_looking:
+            self._next_tick_look = now + TICK_LOOK_EVERY_S
+            self._look_for_tick()
         return True
+
+    # ------------------------------------------------------------ TICK
+
+    def _look_for_tick(self) -> None:
+        """Ask on a thread whether TICK answers (the window must not wait for it)."""
+
+        self._tick_looking = True
+
+        def work() -> None:
+            try:
+                up = tick_answers()
+            except Exception:
+                up = False
+            self.events.put(("tick_seen", up))
+
+        threading.Thread(target=work, name="panel-tick-look", daemon=True).start()
+
+    def _take_tick_state(self, up: bool) -> None:
+        """Show whether TICK answers; say so in the log when it stops or comes back."""
+
+        was = self._tick_up
+        self._tick_up = up
+        if up:
+            self._tick_opened_at = None
+        if was is not None and was != up:
+            running, _kind, _run = self._running()
+            if up:
+                self._append_log("TICK answers again.")
+            elif running and self._headless():
+                self._append_log(
+                    "TICK stopped answering. A league waits for it (up to 3 hours) and starts "
+                    "its cars again when it answers: press 'TICK is off: start it' below, or "
+                    "start TICK from its desktop shortcut.",
+                    error=True,
+                )
+            else:
+                self._append_log("TICK stopped answering.")
+        self._show_tick_state()
+
+    def _show_tick_state(self) -> None:
+        opening = (
+            self._tick_opened_at is not None
+            and time.monotonic() - self._tick_opened_at < TICK_START_GRACE_S
+        )
+        if self._tick_up:
+            text, color = TICK_ON_TEXT, GOOD
+        elif opening:
+            text, color = TICK_STARTING_TEXT, INK_2
+        elif self._tick_up is None:
+            text, color = "Looking for TICK ...", INK_2
+        else:
+            text, color = TICK_OFF_TEXT, CRITICAL
+        if text == self._tick_shown:
+            return
+        self._tick_shown = text
+        self.tick_button.configure(text=text, fg=color)
+
+    def open_tick(self) -> None:
+        """Open TICK as its desktop shortcut does, when it does not answer. It runs on its
+        own: closing the panel does not close it."""
+
+        if self._tick_up:
+            self._append_log("TICK is already running.")
+            return
+        try:
+            opened = start_tick()
+        except OSError as exc:  # FileNotFoundError too: TICK is not where it usually is
+            self._append_log(
+                f"TICK could not be opened: {exc}. Start it from its own shortcut.", error=True
+            )
+            return
+        self._tick_opened_at = time.monotonic()
+        self._next_tick_look = time.monotonic() + 3.0
+        self._append_log(
+            f"Opening TICK ({opened.name}). If its window asks, press its 'Start Services'; "
+            "the button at the bottom turns green once it answers."
+        )
+        self._show_tick_state()
+
+    def _tick_missing(self, what: str) -> bool:
+        """For a headless start: True (and a line in the log) when TICK does not answer now,
+        so the start waits rather than failing a moment later."""
+
+        up = tick_answers()
+        self._take_tick_state(up)
+        if up:
+            return False
+        self._append_log(
+            f"Not started: TICK is not running, and {what} drives in it. Press 'TICK is off: "
+            "start it' (bottom left) or start TICK from its shortcut, then press again.",
+            error=True,
+        )
+        return True
+
+    # ------------------------------------------------------------ the website link
+
+    def _look_for_link(self) -> None:
+        """Look for the website link's programs on a thread (it reads every program's
+        command line, which the window must not wait for)."""
+
+        self._link_looking = True
+        generation = self._link_generation
+
+        def work() -> None:
+            try:
+                pids = find_link_helpers()
+            except Exception:  # the button keeps what it showed
+                pids = self._link_pids or []
+            self.events.put(("link_seen", (generation, pids)))
+
+        threading.Thread(target=work, name="panel-website-link", daemon=True).start()
+
+    def _show_link_state(self) -> None:
+        if self._link_pids is None:
+            text = LINK_STARTING_TEXT if self._link_generation else LINK_OFF_TEXT
+        else:
+            text = LINK_ON_TEXT if self._link_pids else LINK_OFF_TEXT
+        if text == self._link_shown:
+            return
+        self._link_shown = text
+        self.link_button.configure(text=text, fg=GOOD if text == LINK_ON_TEXT else INK_2)
+
+    def toggle_website_link(self) -> None:
+        """Turn the website link on (its window opens) or, after asking, off."""
+
+        helpers = find_link_helpers()
+        self._link_generation += 1  # a look under way when this was clicked is out of date
+        self._next_link_look = time.monotonic() + 2.0
+        if helpers:
+            if not messagebox.askyesno(
+                "Turn the website link off?",
+                "The website and your phone will show this PC as offline until the link "
+                "is turned on again. Training is not affected.",
+                parent=self.root,
+            ):
+                self._link_pids = helpers
+                return
+            end_link_helpers(find_link_helpers())
+            self._link_pids = []
+            self._append_log("Website link turned off: the website shows this PC as offline.")
+            return
+        try:
+            problem = start_link_helper()
+        except OSError as exc:
+            problem = str(exc)
+        if problem:
+            self._link_pids = []
+            self._append_log(f"The website link could not be turned on: {problem}", error=True)
+            return
+        self._link_pids = None  # starting: the next look says whether it runs
+        self._append_log(
+            "Website link turned on: a window opened that keeps this PC linked to the "
+            "website while it is open (the first time it shows a code to type on the "
+            "website, under My PCs, Link a PC)."
+        )
 
     def _draw_charts_when_due(self, now: float) -> None:
         """Redraw the charts when there is new data, they can be seen, and it is their turn.
@@ -9344,7 +10282,9 @@ class ControlPanel:
         running, kind, run = self._running()
         status = self.monitor.status or {}
         if not running and self.others:
-            doing = "training" if self.others[0].kind == "train" else "playing"
+            doing = {"train": "training", "brute": "brute forcing"}.get(
+                self.others[0].kind, "playing"
+            )
             return "Busy", f"another copy is {doing}", WARNING
         if not running:
             outcome = self.monitor.last_session_outcome or ""
@@ -9363,6 +10303,13 @@ class ControlPanel:
             if tuning == "stopped":
                 return "Stopped", "fine-tuning paused", MUTED
             return "Stopped", "ready", MUTED
+        if kind == "brute":
+            if self.stop_requested_at is not None:
+                return "Stopping", "saving", WARNING
+            status = brute_status()
+            if status.get("auto_step_number"):
+                return "Auto TAS", auto_status_words(status), VIOLET
+            return "Brute forcing", brute_status_words(status), VIOLET
         if run is not None and run != self.run_name:
             return "Busy", f"run '{run}' is driving", WARNING
         if self.stop_requested_at is not None:
@@ -9414,15 +10361,20 @@ class ControlPanel:
 
     def _refresh_status(self) -> None:
         label, detail, color = self._state()
-        self.pill.set(label, detail, color)
+        if self.pill.set(label, detail, color):
+            self.root.after_idle(self._fit_app_bar)
         running, _kind, _run = self._running()
         # Another copy's session holds Start and Play back, but Stop cannot reach it.
         free = not running and not self.others
         for button, enabled, color_on in (
             (self.start_button, free, BLUE),
             (self.play_button, free, AXIS),
+            (getattr(self, "brute_button", None), free, AXIS),
+            (getattr(self, "auto_button", None), free, AXIS),
             (self.stop_button, running, STOP_RED),
         ):
+            if button is None:
+                continue
             # Disabled buttons drop back so only usable actions stand out.
             button.configure(
                 state="normal" if enabled else "disabled", bg=color_on if enabled else RAISED
@@ -9436,8 +10388,12 @@ class ControlPanel:
         running, kind, _run = self._running()
         pb_s = self._shown_pb()
 
-        # Road to your PB
+        # Road to your PB. A league champion timed on fresh starts shows that time: the
+        # tests' own average flatters it with the starts it won on.
         champion = monitor.latest_champion_mean_s()
+        board = board_timing(self.run_root)
+        if board is not None:
+            champion = board.seconds
         start = monitor.first_champion_mean_s()
         if champion is None:
             self.hero_time.configure(text="-")
@@ -9445,7 +10401,7 @@ class ControlPanel:
             self.hero_bar.set(None)
             self.hero_start.configure(text="")
         else:
-            self.hero_time.configure(text=f"{champion:.3f} s")
+            self.hero_time.configure(text=race_time(champion))
             gap = champion - pb_s
             self.hero_delta.configure(
                 text=f"{gap:.2f} s slower than your PB"
@@ -9456,13 +10412,13 @@ class ControlPanel:
             if start is not None and start > pb_s:
                 fraction = (start - champion) / (start - pb_s)
             self.hero_bar.set(fraction)
-            self.hero_start.configure(
-                text=""
-                if start is None
-                else f"first test {start:.3f} s"
-                + ("" if fraction is None else f"   ·   {max(0.0, fraction):.0%} of the way")
-            )
-        self.hero_pb.configure(text=f"your PB {pb_s:.3f} s")
+            parts = [] if start is None else [f"first test {race_time(start)}"]
+            if start is not None and fraction is not None:
+                parts.append(f"{max(0.0, fraction):.0%} of the way")
+            if board is not None:
+                parts.append(board.words())
+            self.hero_start.configure(text="   ·   ".join(parts))
+        self.hero_pb.configure(text=f"your PB {race_time(pb_s)}")
 
         # This session
         session = status.get("session") if isinstance(status.get("session"), dict) else {}
@@ -9505,10 +10461,16 @@ class ControlPanel:
         if limits.stop_below_ms is not None:
             self.limit_label.configure(text=self.limit_label.cget("text") + "  ·  stops at your PB")
         if limits.polish_after_stall_minutes is not None and league_size(self.run_name):
+            champion_s = self.monitor.latest_champion_mean_s()
             self.limit_label.configure(
                 text=self.limit_label.cget("text")
-                + f"  ·  fine-tunes after {duration(limits.polish_after_stall_minutes * 60)} "
-                "without a faster champion"
+                + (
+                    "  ·  races this long are not fine-tuned: training goes on"
+                    if champion_s is not None and fine_tune_too_long(champion_s * 1000)
+                    else f"  ·  fine-tunes after "
+                    f"{duration(limits.polish_after_stall_minutes * 60)} without a faster "
+                    "champion"
+                )
             )
         if limits.blocks_after_stall_minutes is not None and one_learner_league(
             self.settings, self.run_name
@@ -9523,7 +10485,7 @@ class ControlPanel:
             self.limit_label.configure(
                 text=f"Fine-tuning the champion  ·  {tuning.get('step') or 'starting'}"
                 + (
-                    f"  ·  usual lap {lap_ms / 1000:.3f} s"
+                    f"  ·  usual lap {race_time(lap_ms / 1000)}"
                     if isinstance(lap_ms, (int, float))
                     else ""
                 )
@@ -9551,7 +10513,12 @@ class ControlPanel:
         self.tiles["Recent average"].set(
             seconds(rolling[-1][1] if rolling else None), "last 20 laps, with exploration"
         )
+        # The fastest lap from the start: a training lap, or a champion test's lap (kept in
+        # best-lap.json, the lap the Maps page hands out) or the champion's own lap.
         best = monitor.best_training_lap_s()
+        kept = fastest_lap_from_start_s(self.run_root)
+        if kept is not None and (best is None or kept < best):
+            best = kept
         furthest = (
             furthest_tile(
                 read_furthest_record(self.run_root), None if reached is None else reached[0]
@@ -9561,15 +10528,16 @@ class ControlPanel:
         )
         if furthest is not None:
             # No finish yet: the furthest any car got (its run can be copied on the Maps page).
-            self.tiles["Best training lap"].set(*furthest)
+            self.tiles["Fastest lap"].set(*furthest)
         elif best is None and reached is not None:
             # A driver learning from nothing: show how far round it gets until it finishes.
-            self.tiles["Best training lap"].set(
+            self.tiles["Fastest lap"].set(
                 f"{reached[1]:.0%}", f"of the lap (last 20 average {reached[0]:.0%})"
             )
         else:
-            self.tiles["Best training lap"].set(
-                seconds(best, 3), "" if best is None else f"{best - pb_s:+.2f} s vs your PB"
+            self.tiles["Fastest lap"].set(
+                seconds(best, 3),
+                "" if best is None else f"{best - pb_s:+.3f} s vs your PB  ·  one lap",
             )
         speed = monitor.training_speed()
         cars = league_size(self.run_name)
@@ -9620,10 +10588,10 @@ class ControlPanel:
                     champion_points,
                     kind="step",
                     label_last=True,
-                    last_text=None if champion is None else f"champion {champion:.3f} s",
+                    last_text=None if champion is None else f"champion {race_time(champion)}",
                 ),
             ],
-            references=[RefLine(pb_s, MUTED, f"your PB {pb_s:.3f} s")],
+            references=[RefLine(pb_s, MUTED, f"your PB {race_time(pb_s)}")],
         )
         tests = monitor.tests
         many = len(tests) > 60
@@ -9650,7 +10618,7 @@ class ControlPanel:
                     ],
                     kind="step",
                     label_last=True,
-                    last_text=None if champion is None else f"{champion:.3f} s",
+                    last_text=None if champion is None else race_time(champion),
                 ),
             ],
             annotations=[

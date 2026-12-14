@@ -105,6 +105,8 @@ from tmrl_speedrun.forever_league import (
     SharedLearnerSpec,
     check_compatible,
     default_members,
+    fine_tune_too_long,
+    fine_tuned_champion,
     read_champion_file,
     read_league_spec,
     read_member_record,
@@ -143,10 +145,20 @@ from tmrl_speedrun.kill_blocks import (
     openplanet_home,
     sync_with_game,
 )
+from tmrl_speedrun.lap_inputs import lap_recipe, line_laps
 from tmrl_speedrun.networks import NETWORKS
 from tmrl_speedrun.replay_budget import KILLED_EXIT_CODES, OUT_OF_MEMORY_WORDS
 from tmrl_speedrun.safe_load import load_state
-from tmrl_speedrun.scout import SHARED_FOLDER, Detour, PracticeBook, SplitTimes
+from tmrl_speedrun.scout import (
+    LOSS_AHEAD_M,
+    NO_DETOUR_PRACTICE_SHARE,
+    PRACTICE_SHARE,
+    SHARED_FOLDER,
+    Detour,
+    PracticeBook,
+    SplitTimes,
+    split_marks_for,
+)
 from tmrl_speedrun.shared_learner import (
     ADDRESS_FILE,
     DEFAULT_CAPACITY,
@@ -161,11 +173,14 @@ from tmrl_speedrun.shared_learner import (
 from tmrl_speedrun.sight import SIGHTS, sight_dimension
 from tmrl_speedrun.start_tries import StartTries
 from tmrl_speedrun.this_pc import LEARNER_NONE, LEARNER_WSL, ThisPC, launcher
+from tmrl_speedrun.tick_service import console_tail, outage_in, tick_answers
 from tmrl_speedrun.tickgym_environment import (
     BACKEND_LIVE,
     BACKEND_TICKGYM,
-    LIVE_GAMEPAD_STEERING,
+    DEFAULT_STEERING,
+    FULL_LOCK_STEERING,
     STEERING_MAPPINGS,
+    FullLockSteering,
     TickGymEnvironment,
     TickGymSettings,
     read_run_backend,
@@ -242,6 +257,12 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 AUTO_POLISH_SCRIPT = PROJECT_ROOT / "tools" / "auto_polish.py"
 AUTO_DETOUR_SCRIPT = PROJECT_ROOT / "tools" / "auto_detour.py"
 LEAGUE_POLL_S = 0.5
+# After TICK stops answering in the middle of a league: how long the league waits for it
+# before it ends, how long a TICK that answers again is given before the cars restart, and
+# how many such restarts one session makes at most.
+TICK_WAIT_S = 3 * 3600.0
+TICK_SETTLE_S = 5.0
+TICK_RECOVERIES_PER_SESSION = 20
 # The preserved source397b learner (see docs/AI_PROJECT_HANDOFF_2026-10-18.md).
 DEFAULT_SOURCE = Path(
     r"\\wsl.localhost\Ubuntu-24.04\home\user\tmrl-runs"
@@ -868,7 +889,31 @@ def new_league_recipe(args: argparse.Namespace, track: Track | None) -> tuple[st
         batch = int(asked_batch)
     else:
         batch = NO_LAP_BATCH if explore else LEARNER_BATCH
-    return config, batch
+    return lap_twin(config, args, track), batch
+
+
+def lap_twin(config: str, args: argparse.Namespace, track: Track | None) -> str:
+    """The recipe a new league's cars get: on a map of several laps its twin with
+    lap-relative race inputs (``lap_inputs.py``), where there is one. Only for a league that
+    starts from scratch: a driver trained with race-wide inputs reads lap-relative ones
+    wrongly. ``--race-inputs race`` keeps the recipe as asked; ``lap`` takes the twin on any
+    map, and stops when there is none."""
+
+    wanted = getattr(args, "race_inputs", "auto") or "auto"
+    if wanted == "race" or not getattr(args, "fresh", False):
+        return config
+    twin = lap_recipe(config)
+    if twin == config:
+        return config
+    if not (PROJECT_ROOT / twin).is_file():
+        if wanted == "lap":
+            raise SystemExit(f"--race-inputs lap: {config} has no lap-relative twin ({twin})")
+        return config
+    if wanted == "auto":
+        line = None if track is None else PROJECT_ROOT / track.centerline
+        if line is None or line_laps(line) < 2:
+            return config
+    return twin
 
 
 def source_champion_car(
@@ -1323,10 +1368,32 @@ def settings_from_args(args: argparse.Namespace) -> ForeverSettings:
         eval_every_episodes=args.eval_every,
         eval_laps_per_side=args.laps_per_side,
         promote_margin_ms=args.promote_margin_ms,
+        champion_timing_laps=champion_timing_laps(args),
+        promote_noise_factor=float(getattr(args, "promote_noise", 0.0) or 0.0),
         rollback_after_stale_blocks=args.rollback_after,
         # Replaced by the batch-scaled default once the config is known.
         critic_warmup_updates=20_000 if args.warmup_updates is None else args.warmup_updates,
     )
+
+
+def champion_timing_laps(args: argparse.Namespace) -> int:
+    """How many fresh starts time a champion (``--timing-laps``; twice the test's laps)."""
+
+    asked = getattr(args, "timing_laps", None)
+    if asked is None:
+        return 2 * int(args.laps_per_side)
+    return max(0, int(asked))
+
+
+def board_protocol(settings: ForeverSettings) -> str:
+    """How a league's champion times are measured, named on its board. Champions timed on
+    fresh starts (since 2026-12-04) are never compared with ones timed the old way, on the
+    first test block's starts, which flattered them."""
+
+    laps = settings.eval_laps_per_side
+    if settings.champion_timing_laps > 0:
+        return f"start_variants_v2x{laps}t{settings.champion_timing_laps}"
+    return f"start_variants_v1x{laps}"
 
 
 def command_train(args: argparse.Namespace) -> int:
@@ -1491,8 +1558,7 @@ def command_train(args: argparse.Namespace) -> int:
                 # Champion times are averages over this many start variants, with laps that
                 # do not finish scored as this run's non-finish score (named where it is not
                 # the usual 120 s: a map whose races may last longer).
-                protocol=f"start_variants_v1x{settings.eval_laps_per_side}"
-                + nonfinish_protocol(trainer.nonfinish_ms),
+                protocol=board_protocol(settings) + nonfinish_protocol(trainer.nonfinish_ms),
                 # Asked for: also keeps the driver fastest from the standard start (a file).
                 record_board=FileRecordBoard(league_root) if args.record_board else None,
                 # One finished lap from the standard start, however many laps a test has.
@@ -1524,14 +1590,33 @@ def command_train(args: argparse.Namespace) -> int:
                         period_s=1.0 / config.action.frequency_hz,
                     )
                     log("Scouting: each training lap takes one detour from the driver's line.")
-                    if args.scout_practice and backend is not None:
-                        trainer.practice = PracticeBook(
-                            seed=config.experiment.seed + 104729 * (1 + member.seed_offset),
-                            shared=league_root / SHARED_FOLDER,
-                            name=root.name,
-                        )
-                        trainer.splits = SplitTimes()
-                        log("It also practises from moments of its own laps that it saves.")
+                if args.scout_practice and backend is not None:
+                    # A scout practises most races from its saved moments, picked by how new
+                    # and fast they are. A car with no detours practises a quarter of its
+                    # races, from where its own laps lose the most time; nothing is forced on
+                    # it, and its timed laps are whole laps from the start.
+                    detours = trainer.detour is not None
+                    line_m = track.length_m if track is not None else None
+                    splits = SplitTimes(split_marks_for(line_m))
+                    ahead = LOSS_AHEAD_M / line_m if line_m else 0.05
+                    trainer.splits = splits
+                    trainer.practice = PracticeBook(
+                        seed=config.experiment.seed + 104729 * (1 + member.seed_offset),
+                        shared=league_root / SHARED_FOLDER,
+                        name=root.name,
+                        share=PRACTICE_SHARE if detours else NO_DETOUR_PRACTICE_SHARE,
+                        detours=detours,
+                        loss_ahead=None
+                        if detours
+                        else (lambda progress: splits.loss_ahead_s(progress, ahead)),
+                    )
+                    log(
+                        "It also practises from moments of its own laps that it saves."
+                        if detours
+                        else f"It practises {NO_DETOUR_PRACTICE_SHARE:.0%} of its races from "
+                        "moments of its own laps that it saves, most where its laps lose time; "
+                        "its timed laps start from the real start."
+                    )
                 if args.start_tries > 0:
                     trainer.start_tries = StartTries(
                         seed=config.experiment.seed + 15485863 * (1 + member.seed_offset),
@@ -1812,6 +1897,7 @@ def ppo_league_settings(args: argparse.Namespace) -> PPOSettings | None:
             ("--learner-replay-on-card", args.learner_replay_on_card),
             ("--learner-lean", args.learner_lean),
             ("--learner-fast", args.learner_fast),
+            ("--learner-graph", args.learner_graph),
             ("--blocks-when-stalled", args.blocks_when_stalled is not None),
         )
         if used
@@ -2252,6 +2338,8 @@ def shared_learner_command(
         command.append("--lean-update")
     if shared.fast_update:
         command.append("--fast-update")
+    if shared.graph_update:
+        command.append("--graph-update")
     if shared.critic_warmup_updates:
         command += ["--critic-warmup", str(shared.critic_warmup_updates)]
     if shared.replay_rows:
@@ -2535,9 +2623,11 @@ def create_league(
                     bool(args.fresh) and not args.no_learner_explore and iqn is None and ppo is None
                 ),
                 scouts=max(0, min(args.learner_scouts, args.league_members - testers)),
-                practice=bool(args.learner_practice) and args.learner_scouts > 0,
+                # With scouts, they practise; with none, every car that does not test.
+                practice=bool(args.learner_practice),
                 lean_update=bool(args.learner_lean),
                 fast_update=bool(args.learner_fast),
+                graph_update=bool(args.learner_graph),
                 critic_warmup_updates=max(0, int(args.learner_critic_warmup)),
                 start_tries=float(args.learner_start_tries),
                 replay_rows=int(args.learner_replay_rows),
@@ -2680,7 +2770,7 @@ def cpu_league_members(
 
     mix = RECIPES[args.league_recipe]
     if args.league_config:
-        config = project_relative(Path(args.league_config))
+        config = lap_twin(project_relative(Path(args.league_config)), args, track)
         return tuple(
             dataclasses.replace(member, config=config)
             for member in default_members(name, args.league_members, recipe=mix)
@@ -3128,6 +3218,25 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
         )
         aggregator.start_session()
         touch(root / HEARTBEAT_FILE)
+        # Each car's command to carry on from its own saved state, for a restart after TICK
+        # stopped answering (``tick_service``).
+        resume_commands: dict[str, list[str]] = {}
+
+        def launch_car(name: str, command: list[str]) -> None:
+            member_root = run_root(name)
+            member_root.mkdir(parents=True, exist_ok=True)
+            (member_root / STOP_FILE).unlink(missing_ok=True)
+            with (member_root / "stderr.log").open("ab") as errors:
+                processes[name] = subprocess.Popen(
+                    command,
+                    cwd=PROJECT_ROOT,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errors,
+                    env=dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"),
+                    creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+
         for index, member in enumerate(spec.members):
             tests = shared is None or index < shared.testers
             command = [
@@ -3150,10 +3259,20 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                     command.append("--remote-average-driver")
                 # The last cars scout; the first ones test, and a testing car's training
                 # laps are the driver's own.
-                if not tests and index >= len(spec.members) - shared.scouts:
+                scout = not tests and index >= len(spec.members) - shared.scouts
+                if scout:
                     command.append("--scout")
-                    if shared.practice:
-                        command.append("--scout-practice")
+                # Practice: the scouts, or with none every car that neither tests nor
+                # drives changed weights (a noise scout).
+                if shared.practice and (
+                    scout
+                    or (
+                        not tests
+                        and shared.scouts == 0
+                        and not shared.noise_scout(index, len(spec.members))
+                    )
+                ):
+                    command.append("--scout-practice")
                 if not tests and shared.start_tries > 0:
                     command += ["--start-tries", repr(shared.start_tries)]
                 if iqn_league:
@@ -3166,6 +3285,7 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                 # driver is QR-SAC's driver network, so its weights are kept too).
                 if tests and args.record_board and not iqn_league:
                     command.append("--record-board")
+            resume_commands[member.name] = list(command)
             if member in new_members:
                 command += [
                     "--config", str(PROJECT_ROOT / member.config),
@@ -3194,19 +3314,7 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                 else:
                     assert source is not None
                     command += ["--source", str(source[0]), "--source-sha256", source[1]]
-            member_root = run_root(member.name)
-            member_root.mkdir(parents=True, exist_ok=True)
-            (member_root / STOP_FILE).unlink(missing_ok=True)
-            with (member_root / "stderr.log").open("ab") as errors:
-                processes[member.name] = subprocess.Popen(
-                    command,
-                    cwd=PROJECT_ROOT,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=errors,
-                    env=dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"),
-                    creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
+            launch_car(member.name, command)
         if shared is not None:
             (root / LEARNER_STOP_FILE).unlink(missing_ok=True)
             command = shared_learner_command(
@@ -3278,6 +3386,10 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
             f"train_forever.py stop --run-name {root.name} to stop every car safely."
         )
         reported: set[str] = set()
+        # Cars that stopped because TICK stopped answering, waiting for it to come back.
+        waiting_for_tick: set[str] = set()
+        tick_lost_at: float | None = None
+        tick_recoveries = 0
         stopping = False
         said_polished = False
         said_tried = False
@@ -3316,6 +3428,44 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                             f"{name} stopped (exit code {process.returncode}); see "
                             f"runs/forever/{name}/console.log"
                         )
+                    if (
+                        not stopping
+                        and process.returncode != 0
+                        and name in resume_commands
+                        and tick_recoveries < TICK_RECOVERIES_PER_SESSION
+                        and outage_in(console_tail(run_root(name) / "console.log"))
+                    ):
+                        if not waiting_for_tick:
+                            tick_lost_at = time.monotonic()
+                            log(
+                                "TICK stopped answering. The league waits for it and restarts "
+                                "its cars when it answers again (open TICK and press Start "
+                                "Services if it is closed); the learner waits meanwhile."
+                            )
+                        waiting_for_tick.add(name)
+            if waiting_for_tick and not stopping:
+                if tick_answers():
+                    # Give a TICK that has just started a moment to take sessions.
+                    time.sleep(TICK_SETTLE_S)
+                    for name in sorted(waiting_for_tick):
+                        launch_car(name, resume_commands[name])
+                        reported.discard(name)
+                    tick_recoveries += 1
+                    log(
+                        f"TICK answers again: restarted {len(waiting_for_tick)} car(s) from "
+                        "their saved state."
+                    )
+                    waiting_for_tick.clear()
+                    tick_lost_at = None
+                    continue
+                if tick_lost_at is not None and time.monotonic() - tick_lost_at > TICK_WAIT_S:
+                    log(
+                        f"TICK did not answer for {TICK_WAIT_S / 3600:.0f} h; the league stops. "
+                        "Start TICK, then start training again to carry on."
+                    )
+                    waiting_for_tick.clear()
+            if not active and waiting_for_tick and not stopping:
+                continue  # every car is waiting for TICK; the league is not over
             if not active:
                 said = aggregator.stop_reason or stop.reason or "stop requested"
                 if not stopping:
@@ -3394,8 +3544,10 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                     )
                     # An IQN champion is not fine-tuned (polish_driver.py tunes QR-SAC
                     # drivers only), and an IQN league takes no block step either.
+                    long_race = fine_tune_too_long(aggregator.best_time_ms)
                     polish_due = (
                         not iqn_league
+                        and not long_race
                         and limits.polish_after_stall_minutes is not None
                         and stalled >= limits.polish_after_stall_minutes
                     )
@@ -3404,6 +3556,13 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
                         log(
                             f"{reason[0].upper()}{reason[1:]}; an IQN champion is not "
                             "fine-tuned, so training goes on."
+                        )
+                    elif long_race and not said_polished:
+                        said_polished = True
+                        log(
+                            f"{reason[0].upper()}{reason[1:]}; races here take "
+                            f"{aggregator.best_time_ms / 60000:.1f} min, too long for the "
+                            "fine-tune to measure its small changes, so training goes on."
                         )
                     if blocks_due and not blocks_tried(root):
                         # The block comes first: a new way round a corner is worth more
@@ -3479,6 +3638,11 @@ def league_session(args: argparse.Namespace, spec: LeagueSpec | None, after: dic
             log.close()
 
 
+# Play's lap of a fine-tuned champion, kept in that fine-tune's folder: the champion's own
+# lap file (champion-lap-inputs.txt) stays the champion's.
+FINE_TUNED_LAP_INPUTS_FILE = "play-lap-inputs.txt"
+
+
 def command_play(args: argparse.Namespace) -> int:
 
     from tmrl_speedrun.evaluation import (
@@ -3507,6 +3671,18 @@ def command_play(args: argparse.Namespace) -> int:
             f"{args.run_name} --driver {champion_path} --out <folder>"
         )
     log = Console(root / "console.log")
+    # A finished fine-tune of this very champion that its own check timed faster is driven
+    # instead (tools/auto_polish.py keeps it apart; the league never writes it in).
+    tuned = fine_tuned_champion(root, champion["actor"])
+    driver_path = champion_path if tuned is None else tuned.path
+    lap_inputs = root / CHAMPION_LAP_INPUTS_FILE
+    if tuned is not None:
+        lap_inputs = tuned.path.parent / FINE_TUNED_LAP_INPUTS_FILE
+        log(
+            f"Driving the fine-tuned champion: {tuned.usual_ms / 1000:.3f} s against the "
+            f"champion's {tuned.champion_ms / 1000:.3f} s on the fine-tune's held-out real "
+            f"laps ({tuned.path})."
+        )
     lock = acquire_driver_lock() if backend is None else acquire_run_lock(root)
     stop = StopSignal(stop_file=root / STOP_FILE)
     finished = threading.Event()
@@ -3522,8 +3698,8 @@ def command_play(args: argparse.Namespace) -> int:
         policy = FrozenDeterministicSACPolicy(
             observation_dim=int(champion["observation_dim"]),
             hidden_sizes=tuple(int(width) for width in champion["hidden_sizes"]),
-            actor_state=champion["actor"],
-            source_checkpoint_sha256=sha256_file(champion_path),
+            actor_state=champion["actor"] if tuned is None else tuned.actor,
+            source_checkpoint_sha256=sha256_file(driver_path),
             algorithm_name="qrsac",
             pedal_modes=int(champion["pedal_modes"]),
             hybrid_mode_distribution=str(champion["hybrid_mode_distribution"]),
@@ -3543,7 +3719,7 @@ def command_play(args: argparse.Namespace) -> int:
         laps = args.laps
         if backend is not None:
             session = open_gym_session(config, backend, root, log, track)
-            play_gym_champion(session.environment, policy, root, log, stop)
+            play_gym_champion(session.environment, policy, lap_inputs, log, stop)
             session.close()
             session = None
             if args.no_demo or stop():
@@ -3586,13 +3762,17 @@ def command_play(args: argparse.Namespace) -> int:
                 _uid, finish_zone = read_finish_zone(backend.map_path)
         session_dir = root / "sessions" / ("play-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
         session = open_live_session(config, session_dir, log, stop)
-        log(f"Driving the champion. Press Ctrl+C here or run {launcher('STOP_FOREVER')} to stop.")
+        who = "champion" if tuned is None else "fine-tuned champion"
+        log(f"Driving the {who}. Press Ctrl+C here or run {launcher('STOP_FOREVER')} to stop.")
         runner_owns_environment = True  # the runner closes (and neutralizes) the environment
         live_environment = session.environment
         if finish_zone is not None:
             from tmrl_speedrun.lap_recorder import FinishAtLine
 
             live_environment = FinishAtLine(live_environment, finish_zone)
+        if demo and backend is not None and backend.steering == FULL_LOCK_STEERING:
+            # Full lock as the simulator gives it (tickgym_environment.FULL_LOCK_FROM).
+            live_environment = FullLockSteering(live_environment)
         with contextlib.suppress(DeterministicEvaluationStopped):
             run_live_deterministic_evaluation(
                 environment=live_environment,
@@ -3680,13 +3860,14 @@ def explain_live_start_failure(exc: BaseException) -> list[str]:
 def play_gym_champion(
     environment: TickGymEnvironment,
     policy: Any,
-    root: Path,
+    inputs_path: Path,
     log: Callable[[str], None],
     stop: Callable[[], bool],
 ) -> None:
-    """Drive the champion once in the gym, from the standard start, and save the lap as a
-    TICK input file. The lap is exactly repeatable; a champion's test time is its average
-    over several starts, so it usually differs from this one lap."""
+    """Drive the champion (or its fine-tuned driver) once in the gym, from the standard
+    start, and save the lap as a TICK input file at ``inputs_path``. The lap is exactly
+    repeatable; a champion's test time is its average over several starts, so it usually
+    differs from this one lap."""
 
     environment.start()
     observation = environment.reset().observation
@@ -3703,7 +3884,6 @@ def play_gym_champion(
     if result.reason != "finish":
         log(f"[play 1] no finish ({result.reason}) after {steps} decisions")
         return
-    inputs_path = root / CHAMPION_LAP_INPUTS_FILE
     environment.export_lap(inputs_path)
     log(f"[play 1] {result.frame.race_time_ms / 1000:.3f}s  ({steps} decisions, headless)")
     log(f"Lap inputs saved to {inputs_path}")
@@ -3993,6 +4173,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--promote-margin-ms", type=float, default=100.0)
     train.add_argument(
+        "--timing-laps",
+        type=int,
+        default=None,
+        help=(
+            "where laps repeat exactly (a gym): time each champion on this many fresh starts "
+            "no test chose it on (default: twice --laps-per-side; 0 = the old way, the first "
+            "test block's average)"
+        ),
+    )
+    train.add_argument(
+        "--promote-noise",
+        type=float,
+        default=1.0,
+        help=(
+            "a re-test promotes only when the candidate is faster by the margin plus this "
+            "many standard errors of the start-by-start difference (0 = the margin alone)"
+        ),
+    )
+    train.add_argument(
         "--rollback-after",
         type=int,
         default=3,
@@ -4110,6 +4309,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     train.add_argument(
+        "--learner-graph",
+        action="store_true",
+        help=(
+            "a shared learner records its update on the graphics card once and replays "
+            "it (graph_learner.py): the same learning to rounding, with more updates a "
+            "second; check it first with tools/check_graph_learner.py"
+        ),
+    )
+    train.add_argument(
         "--learner-lean",
         action="store_true",
         help=(
@@ -4123,6 +4331,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "a shared learner keeps its replay on the graphics card instead of in RAM: the "
             "same learning, with about 5 GB of RAM freed"
+        ),
+    )
+    train.add_argument(
+        "--race-inputs",
+        choices=("auto", "race", "lap"),
+        default="auto",
+        help=(
+            "what a new league's race inputs say: 'auto' gives a map of several laps "
+            "lap-relative ones (where the car is in its lap; the race clock stays, for "
+            "moving obstacles), 'race' keeps them race-wide, 'lap' takes lap-relative ones "
+            "on any map"
         ),
     )
     train.add_argument(
@@ -4200,8 +4419,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--learner-practice",
         action="store_true",
         help=(
-            "the scouts also save moments of their laps and take most of their races up "
-            "from one of them (needs --learner-scouts)"
+            "cars save moments of their own laps and take races up from them: scouts (with "
+            "--learner-scouts) most of their races; with no scouts, every car that does not "
+            "test a quarter of its races, from where its laps lose the most time. Timed laps "
+            "always start from the real start"
         ),
     )
     train.add_argument(
@@ -4342,7 +4563,7 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument(
         "--gym-steering",
         choices=STEERING_MAPPINGS,
-        default=LIVE_GAMEPAD_STEERING,
+        default=DEFAULT_STEERING,
         help="how policy steering maps to gym steering levels (new tickgym run)",
     )
     train.add_argument("--gym-seed", type=int, default=1, help="race seed (new tickgym run)")

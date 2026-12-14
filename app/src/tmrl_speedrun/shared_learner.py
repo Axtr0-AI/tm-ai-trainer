@@ -146,11 +146,34 @@ FINISHED_META = "finished.json"
 # has a new lap to keep writes it.
 FINISHED_SAVE_EVERY_S = 30 * 60.0
 LAP_TIME_FIELD = "lap_ms"
+# Marks a finished race taken up at a saved point (practice): its time is an estimate (the
+# middle lap's time to where it began, plus what was driven), so it never sets the fastest
+# lap the store of finished laps is gated by. Older cars send no such mark.
+PRACTICE_FIELD = "practice"
 # Once the buffer of finished laps is full, only laps within this share of the fastest lap
 # seen go into it. While finishes are rare every one is kept; once every lap finishes, the
 # buffer would otherwise just hold the last half minute of driving, and a lap that found a
 # faster way would be gone again before it was learned from.
 FAST_LAP_MARGIN = 0.01
+# With no rows from any car for this long (TICK went away, every car stopped) the learner
+# stops updating until rows come again. On 2026-12-04 it made about 4,000 updates on the
+# same rows while every car was down.
+IDLE_WITHOUT_ROWS_S = 90.0
+
+
+def champion_finishes_all(record_file: Path) -> bool:
+    """Whether the league has a champion that finished every lap it was timed on. A
+    champion that finishes more laps than the one before it is promoted even when it
+    misses some (2026-12-04); until one finishes them all the learner keeps exploring. A
+    record from before that rule has no ``finished_all`` and always finished them all."""
+
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return record_file.is_file()  # half-written: as before, the file is what counts
+    return not isinstance(record, dict) or record.get("finished_all", True) is not False
 
 
 def race_spool_rows(
@@ -254,14 +277,17 @@ class RowSpool:
     def add(self, rows: Sequence[Any]) -> None:
         self._rows.extend(rows)
 
-    def take(self, lap_ms: int | None = None) -> bytes | None:
+    def take(self, lap_ms: int | None = None, *, practice: bool = False) -> bytes | None:
         """Everything collected so far as one packed chunk; ``None`` when there is nothing.
-        ``lap_ms`` is the lap time, when the rows are one lap that reached the finish."""
+        ``lap_ms`` is the lap time, when the rows are one lap that reached the finish;
+        ``practice`` says that lap was taken up at a saved point."""
 
         if not self._rows:
             return None
         rows, self._rows = self._rows, []
         chunk: dict[str, Any] = {} if lap_ms is None else {LAP_TIME_FIELD: np.int64(lap_ms)}
+        if practice and lap_ms is not None:
+            chunk[PRACTICE_FIELD] = np.bool_(True)
         chunk |= {
             "observations": np.asarray([row.observation for row in rows], dtype=np.float32),
             "actions": np.asarray([row.action for row in rows], dtype=np.float32),
@@ -308,6 +334,13 @@ def chunk_lap_ms(packed: bytes) -> int | None:
 
     with np.load(io.BytesIO(packed)) as data:
         return int(data[LAP_TIME_FIELD]) if LAP_TIME_FIELD in data.files else None
+
+
+def chunk_is_practice(packed: bytes) -> bool:
+    """Whether a chunk's finished lap was taken up at a saved point (its time an estimate)."""
+
+    with np.load(io.BytesIO(packed)) as data:
+        return PRACTICE_FIELD in data.files and bool(data[PRACTICE_FIELD])
 
 
 def rows_over_horizon(chunk: dict[str, NDArray[Any]], max_n_steps: int | None) -> int:
@@ -596,14 +629,16 @@ class RemoteLearnerLink:
         if len(self.spool) >= self.spool.max_rows:
             self.flush()
 
-    def flush(self, *, finished: bool = False, lap_ms: int | None = None) -> bool:
+    def flush(
+        self, *, finished: bool = False, lap_ms: int | None = None, practice: bool = False
+    ) -> bool:
         """Send every row collected so far; ``False`` if the learner could not be reached,
         in which case the rows are kept (up to a limit) for the next try. ``finished`` says
         these rows are one lap that reached the finish, which the learner also keeps apart;
-        ``lap_ms`` is that lap's time."""
+        ``lap_ms`` is that lap's time, ``practice`` that it was taken up at a saved point."""
 
         count = len(self.spool)
-        packed = self.spool.take(lap_ms if finished else None)
+        packed = self.spool.take(lap_ms if finished else None, practice=practice)
         if packed is not None:
             self._pending.append((count, packed, TAG_FINISHED if finished else TAG_ROWS))
         try:
@@ -861,6 +896,7 @@ class SharedLearner:
         explore_until_champion: bool = False,
         lean_update: bool = False,
         fast_update: bool = False,
+        graph_update: bool = False,
         critic_warmup_updates: int = 0,
         network: str | None = None,
         replay_on_card: bool = False,
@@ -940,7 +976,10 @@ class SharedLearner:
                     ("a network other than plain layers", network is not None),
                     ("a running average of the driver", average_decay is not None),
                     ("a replay on the graphics card", replay_on_card),
-                    ("the lean or fast QR-SAC update", lean_update or fast_update),
+                    (
+                        "the lean, fast or graph QR-SAC update",
+                        lean_update or fast_update or graph_update,
+                    ),
                 )
                 if used
             ]
@@ -1020,6 +1059,9 @@ class SharedLearner:
         # The fast learner goes further the same way (fast_learner.py): five waits an
         # update instead of about fifty, the same weights bit for bit on the processor.
         self.fast_update = fast_update
+        # The graph learner records the fast update on the card once and replays it
+        # (graph_learner.py): the processor no longer waits for the card each update.
+        self.graph_update = graph_update
         self.network = network  # the league's recorded network (networks.py)
         if self.iqn is not None:
             # The lean and fast options only regroup a QR-SAC update's waits for the card;
@@ -1048,7 +1090,9 @@ class SharedLearner:
                 seed=config.experiment.seed,
             )
         else:
-            self.learner = learner_class(network, lean=lean_update, fast=fast_update)(
+            self.learner = learner_class(
+                network, lean=lean_update, fast=fast_update, graph=graph_update
+            )(
                 observation_dim,
                 algorithm,
                 seed=config.experiment.seed,
@@ -1739,8 +1783,12 @@ class SharedLearner:
                     ):
                         add_chunk(kept, chunk, max_n_steps=limit)
                         self.kept_laps += 1
-                    if lap_ms is not None and (
-                        self.fastest_lap_ms is None or lap_ms < self.fastest_lap_ms
+                    # A practice race's time is an estimate: only a whole lap from the
+                    # start sets the fastest lap the store is gated by.
+                    if (
+                        lap_ms is not None
+                        and not chunk_is_practice(packed)
+                        and (self.fastest_lap_ms is None or lap_ms < self.fastest_lap_ms)
                     ):
                         self.fastest_lap_ms = lap_ms
             except (OSError, ValueError, KeyError, EOFError):
@@ -1877,7 +1925,7 @@ class SharedLearner:
             return
         # A league whose champion was set aside for new kill blocks has a trained
         # driver: it has one stretch to relearn, not a finish to find.
-        has_champion = (self.root / CHAMPION_RECORD_FILE).is_file()
+        has_champion = champion_finishes_all(self.root / CHAMPION_RECORD_FILE)
         exploring = not has_champion and not (self.root / SET_ASIDE_FOLDER).is_dir()
         if exploring is self.exploring:
             return
@@ -2027,6 +2075,9 @@ class SharedLearner:
             "seconds_publishing": self.seconds_publishing,
             "lean_update": self.lean_update,
             "fast_update": self.fast_update,
+            "graph_update": self.graph_update,
+            "graph_recordings": getattr(self.learner, "graph_captures", 0),
+            "graph_error": getattr(self.learner, "graph_error", None),
             "network": self.network,
             "replay_on_card": self.replay_on_card,
             "critic_warmup_left": self.critic_warmup_left,
@@ -2194,12 +2245,26 @@ class SharedLearner:
         next_status = 0.0
         next_report = time.monotonic() + report_every_s
         next_save = time.monotonic() + save_every_s
+        last_rows_at = time.monotonic()
+        idle = False
         try:
             while not stop():
                 began = time.perf_counter()
                 added = self.ingest()
                 between = time.perf_counter()
-                done = self.train(0.25)
+                if added:
+                    last_rows_at = time.monotonic()
+                    if idle:
+                        idle = False
+                        self.log("Rows are coming in again: learning goes on.")
+                if not idle and time.monotonic() - last_rows_at > IDLE_WITHOUT_ROWS_S:
+                    idle = True
+                    self.log(
+                        f"No rows from the cars for {IDLE_WITHOUT_ROWS_S:.0f} s (TICK down, or "
+                        "every car stopped): learning waits for them, as learning the same "
+                        "rows over and over would only learn them by heart."
+                    )
+                done = 0 if idle else self.train(0.25)
                 self.seconds_ingesting += between - began
                 self.seconds_training += time.perf_counter() - between
                 if not added and not done:
